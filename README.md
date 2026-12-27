@@ -21,7 +21,7 @@ An update that can't be downloaded or built leaves the version you have in place
 ## Dashboard
 
 - **Overview:** signal, connection checks, live signal and latency charts, and a diagnosis.
-- **Channels:** nearby networks per channel, to spot congestion.
+- **Channels:** nearby networks per channel, to spot congestion. Press `p` to see their names.
 - **Log:** disconnects, channel changes, outages, lost packets and latency spikes, with times.
 - **Map:** follows the route to a server far away and shows it travelling over a world map.
 
@@ -30,6 +30,7 @@ An update that can't be downloaded or built leaves the version you have in place
 | `tab`, `←` `→`, `1`-`4` | switch view |
 | `r` | rerun the checks. IP, DNS and web also run every minute, and everything runs when the connection changes |
 | `s` | scan channels |
+| `p` | on the Channels tab: ask macOS for permission to see network names |
 | `↑` `↓`, `j` `k`, page up/down | scroll |
 | `q`, `ctrl-c` | quit |
 
@@ -89,9 +90,9 @@ A location is dropped when the reply came back faster than light in fibre could 
 
 - Routes are traced over IPv4, and follow the default route, so through a VPN if one is on.
 - Large sites answer from a data centre near you, so tracing them rarely leaves the country.
-- macOS hides the network name from command-line tools without location permission.
+- macOS hides network names from programs without location permission, because the networks around you give away where you are. Press `p` on the Channels tab to ask for it. wifi-doctor never reads your position. macOS gives names only to an app it started itself, so a small helper, `network-names.app`, gets them. It is rebuilt only when its own code changes, and then macOS asks again.
 - Moving between access points on the same channel isn't detected, because macOS hides the AP's address too.
 
 ## Code
 
-`Sources/Model.swift` holds the thresholds and diagnosis rules, `Probes.swift` the measurements, `Monitor.swift` the live collection, `PathChecks.swift` the IPv6 and MTU checks, `Trace.swift` and `Geo.swift` the route and where its routers are, `Dashboard.swift`, `Map.swift` and `Terminal.swift` the screen, `Report.swift` the plain outputs. `./build.sh` builds without installing. Run `./test.sh` for the tests, or `./test.sh --show` to see the dashboard on a few broken networks. The coastline in `Coastline.swift` is made by `Tools/coastline.py` from [Natural Earth](https://www.naturalearthdata.com) data, which is in the public domain.
+`Sources/Model.swift` holds the thresholds and diagnosis rules, `Probes.swift` the measurements, `Monitor.swift` the live collection, `Names.swift` the network names, `PathChecks.swift` the IPv6 and MTU checks, `Trace.swift` and `Geo.swift` the route and where its routers are, `Dashboard.swift`, `Map.swift` and `Terminal.swift` the screen, `Report.swift` the plain outputs. `./build.sh` builds without installing. `Helper/` is the app that may see network names. Run `./test.sh` for the tests, or `./test.sh --show` to see the dashboard on a few broken networks. The coastline in `Coastline.swift` is made by `Tools/coastline.py` from [Natural Earth](https://www.naturalearthdata.com) data, which is in the public domain.

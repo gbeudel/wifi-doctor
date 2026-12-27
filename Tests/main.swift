@@ -106,6 +106,46 @@ diagnosis("large packets vanish in the VPN", with { $0.ip!.defaultInterface = "u
 diagnosis("smaller packets, properly reported", with { $0.mtu = MTUInfo(interface: "en0", link: 1500, path: 1492, silent: false) }, [])
 diagnosis("ISP down hides both", with { $0.internet = dead; $0.http = noWeb; $0.dns = noDNS; $0.ipv6 = .broken }, [(.bad, "problem is upstream")])
 
+// MARK: Network names
+
+let named = ChannelUse(band: .ghz5, channel: 44, networks: [.init(name: "Guest", rssi: -52), .init(name: nil, rssi: -60), .init(name: "Home", rssi: -48), .init(name: "Guest", rssi: -70)])
+expect(named.nameList == "Home -48 · Guest -52 · 1 without a name", "names, strongest first and once each: \(named.nameList)")
+expect(ScanInfo(channels: [named]).hasNames && !ScanInfo(channels: [ChannelUse(band: .ghz5, channel: 1, rssis: [-50])]).hasNames, "whether a scan has names")
+expect(askHelper(.names, in: "/nowhere") == Names(access: .unavailable), "no helper, no names")
+expect(visibleName("Home") == "Home" && visibleName("") == nil && visibleName("  ") == nil && visibleName(nil) == nil && visibleName("a\u{1B}[2Jb")?.contains("\u{1B}") == false, "names fit for the screen")
+let grouped = byChannel([Heard(band: 2, channel: 44, rssi: -50, name: "A"), Heard(band: 1, channel: 6, rssi: -60, name: nil), Heard(band: 2, channel: 44, rssi: -70, name: "B"), Heard(band: 3, channel: 44, rssi: -80, name: nil)])
+expect(grouped.map(\.channel) == [6, 44, 44] && grouped.map(\.band) == [.ghz2, .ghz5, .ghz6] && grouped[1].nameList == "A -50 · B -70", "a scan by channel")
+let report = Names(access: .allowed, own: "Home", networks: [Heard(band: 2, channel: 44, rssi: -50, name: "Home")])
+expect((try? JSONDecoder().decode(Names.self, from: JSONEncoder().encode(report))) == report, "the helper's report survives the trip")
+do {
+    var r = Recorder()
+    r.record(names: Names(access: .notAsked), at: Date())
+    expect(r.state.names == .notAsked && r.state.events.isEmpty, "looking at the permission isn't news")
+    r.setAsking(); r.record(names: Names(access: .notAsked), at: Date())
+    expect(r.state.asking, "a routine look doesn't end the question")
+    r.record(names: Names(access: .refused), answered: true, at: Date())
+    expect(!r.state.asking && r.state.events.last?.text == "Network names stay hidden", "a refusal")
+    r.setAsking(); r.record(names: Names(access: .allowed, own: "Home"), answered: true, at: Date())
+    expect(!r.state.asking && r.state.ownName == "Home" && r.state.events.last?.level == .ok, "permission given")
+}
+do {
+    let lock = NSLock(); var answer = NameAccess.notAsked, questions = 0, scans: [Bool] = []
+    func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
+    let m = Monitor(Probes(link: { .noInterface }, scan: { withNames in locked { scans.append(withNames) }; return ScanInfo(channels: withNames ? [named] : []) },
+                           names: { locked { Names(access: answer) } }, ask: { _ in usleep(200_000); locked { questions += 1; answer = .allowed } }))
+    m.askForNames()
+    expect(locked { questions } == 0 && !m.state.0.asking, "nothing to ask before the permission is known")
+    m.scan(); usleep(200_000)
+    expect(locked { scans } == [false] && m.state.0.names == .notAsked, "a scan without permission finds out about it")
+    m.askForNames(); m.askForNames(); usleep(600_000)
+    expect(locked { questions } == 1 && locked { scans } == [false, true] && m.state.0.snapshot.scan?.hasNames == true, "one question, then a scan with names")
+    m.askForNames(); usleep(300_000)
+    expect(locked { questions } == 1, "no question when names are allowed")
+    locked { answer = .refused }
+    m.scan(); usleep(200_000)
+    expect(locked { scans } == [false, true, true] && m.state.0.names == .allowed, "still allowed as long as names come in")
+}
+
 // MARK: Largest packet
 
 func path(_ limit: Int, reports: Bool, hint: Bool = true) -> (Int) -> LargePing { { $0 <= limit ? .answered : (reports ? .tooBig(hint ? limit : nil) : .lost) } }
@@ -345,7 +385,7 @@ let reconnect = play(16) { net in
     let online = { net.now < 4 || net.now > 9 }
     return Probes(link: { (4..<7).contains(net.now) ? .off("en0") : up }, ip: { _ in online() ? healthy().ip! : IPInfo() },
                   burst: { _, _ in quickBurst(online()) }, dns: { _ in if !online() { sleep(3); return noDNS }; return healthy().dns! },
-                  http: { online() ? healthy().http! : noWeb }, ipv6: { _ in .notOffered }, mtu: { _ in nil }, scan: { ScanInfo() })
+                  http: { online() ? healthy().http! : noWeb }, ipv6: { _ in .notOffered }, mtu: { _ in nil }, scan: { _ in ScanInfo() }, names: { Names(access: .unavailable) })
 }
 expect(reconnect.last?.title == "healthy" && reconnect.allSatisfy { ["healthy", "measuring"].contains($0.title) || $0.title.hasPrefix("Wi-Fi is off") }, "a normal reconnect raises no false alarm: \(reconnect)")
 
@@ -353,7 +393,7 @@ let moved = play(16) { net in
     // At 4 s the Mac lands on another network without a visible disconnect, and that one is dead.
     let ok = { net.now < 4 }
     return Probes(link: { up }, ip: { _ in ok() ? healthy().ip! : otherIP }, burst: { _, _ in quickBurst(ok()) },
-                  dns: { _ in if !ok() { sleep(4); return noDNS }; return healthy().dns! }, http: { ok() ? healthy().http! : noWeb }, ipv6: { _ in .notOffered }, mtu: { _ in nil }, scan: { ScanInfo() })
+                  dns: { _ in if !ok() { sleep(4); return noDNS }; return healthy().dns! }, http: { ok() ? healthy().http! : noWeb }, ipv6: { _ in .notOffered }, mtu: { _ in nil }, scan: { _ in ScanInfo() }, names: { Names(access: .unavailable) })
 }
 expect(moved.last?.title.contains("(198.51.100.1) is not answering") == true && !moved.contains { $0.at > 8 && $0.title == "healthy" }, "a dead new network is never called healthy: \(moved)")
 
@@ -429,6 +469,17 @@ for places in [[], [amsterdam], [tokyo, newark], [Place(city: "Pole", country: "
         var c = Canvas(Swift.max(1, w), Swift.max(1, h)); drawMap(&c, x: 0, y: 0, w: w, h: h, stops: places, zoom: zoom, progress: p); checks += 1
     } } }
 }
+func channels(_ scan: ScanInfo?, _ names: NameAccess?, asking: Bool = false, _ w: Int = 80) -> String {
+    var l = live(with { $0.scan = scan }); l.names = names; l.asking = asking
+    var v = ViewState(); v.tab = .channels
+    let c = render(l, &v, w, 30, t0 + 90)
+    return (0..<30).map { c.text($0) }.joined(separator: "\n")
+}
+let bare = ScanInfo(channels: [ChannelUse(band: .ghz5, channel: 44, rssis: [-50])])
+expect(channels(ScanInfo(channels: [named]), .notAsked).contains("Home -48 · Guest -52") && !channels(ScanInfo(channels: [named]), .notAsked).contains("Press p"), "names are shown, without a hint")
+expect(channels(bare, .notAsked).contains("Press p to ask") && channels(nil, .notAsked).contains("Press p to ask"), "how to get names")
+expect(channels(bare, .notAsked, asking: true).contains("Choose Allow") && channels(bare, .refused).contains("System Settings"), "while asking, and after a refusal")
+expect(!channels(bare, .allowed).contains("hides") && !channels(bare, .unavailable).contains("hides") && !channels(bare, nil).contains("hides"), "no hint when it wouldn't help")
 let cramped = screen(live(with { $0.ipv6 = .broken; $0.mtu = MTUInfo(interface: "en0", link: 1500, path: 1420, silent: true) }), 80, 24).0
 expect(cramped.contains("offered, but broken") && cramped.contains("1420, larger ones lost"), "problems stay visible when there is little room")
 expect(small.contains("DNS  "), "the DNS row fits at 80x24")

@@ -30,10 +30,11 @@ struct Reporter {
         header("1. Wi-Fi link")
         let state = readLink()
         s.link = state
+        let names = askHelper(.names)
         if let l = state.info {
             let signal = rssiLevel(l.rssi)
             line(.info, "Interface", l.interface)
-            line(.info, "Network", l.ssid ?? "(name hidden by macOS location privacy)")
+            line(.info, "Network", l.ssid ?? names.own ?? "(name hidden by macOS location privacy)")
             line(signal.level, "Signal (RSSI)", "\(l.rssi) dBm, \(signal.word)")
             line(.info, "Noise", l.noise == 0 ? "not reported" : "\(l.noise) dBm")
             if let snr = l.snr { line(snrLevel(snr), "SNR", "\(snr) dB") }
@@ -106,7 +107,7 @@ struct Reporter {
 
         if scan {
             header("7. Nearby networks")
-            let r = scanChannels()
+            let r = scanChannels(withNames: names.access == .allowed)
             s.scan = r
             s.scan?.link = state.info
             if let e = r.error { line(.warn, "Scan", "failed: \(e)") }
@@ -114,7 +115,9 @@ struct Reporter {
             for c in r.channels {
                 let mine = state.info.map { $0.band == c.band && $0.channel == c.channel } ?? false
                 line(.info, "  \(c.band.name) ch \(c.channel)", "\(c.rssis.count) networks (\(c.strong) strong, best \(c.best) dBm)" + (mine ? paint(" ← you", "35;1") : ""))
+                if r.hasNames { for t in wrap(c.nameList, 70) { print("       " + t) } }
             }
+            if r.error == nil && !r.hasNames && [.notAsked, .refused].contains(names.access) { line(.info, "Names", "hidden by macOS. To allow them: wifi-doctor, 2 (Channels), p") }
         }
 
         let findings = diagnose(s)
@@ -152,7 +155,8 @@ struct Reporter {
         case nil: break
         }
         if let m = s.mtu { o["mtu"] = ["interface": m.interface, "link": m.link, "path": m.path, "larger_vanish": m.silent] }
-        if let e = s.scan?.error { o["scan_error"] = e } else if let c = s.scan { o["scan"] = c.channels.map { ["band": $0.band.name, "channel": $0.channel, "count": $0.rssis.count, "strong": $0.strong, "best_rssi": $0.best] } }
+        if let e = s.scan?.error { o["scan_error"] = e } else if let c = s.scan { o["scan"] = c.channels.map { ["band": $0.band.name, "channel": $0.channel, "count": $0.rssis.count, "strong": $0.strong, "best_rssi": $0.best,
+            "networks": $0.networks.map { n -> [String: Any] in n.name.map { ["name": $0, "rssi": n.rssi] } ?? ["rssi": n.rssi] }] } }
         guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }

@@ -129,7 +129,7 @@ private func linkPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState) {
     field(&c, i, 4, "Rate", l.txRate <= 0 ? "not reported" : "\(Int(l.txRate)) Mbps", rateLevel(l.txRate))
     field(&c, i, 5, "Mode", phyName(l.phy), .info)
     field(&c, i, 6, "Security", securityName(l.security), securityLevel(l.security))
-    field(&c, i, 7, "Network", l.ssid ?? "name hidden by macOS", .info)
+    field(&c, i, 7, "Network", l.ssid ?? s.ownName ?? "name hidden by macOS", .info)
 }
 
 private func connectionPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState) {
@@ -238,6 +238,17 @@ private func diagnosisLines(_ s: LiveState, _ findings: [Finding], _ width: Int)
     return lines
 }
 
+// MARK: - Channels
+
+private func namesHint(_ s: LiveState) -> String? {
+    if s.asking && s.names == .notAsked { return "macOS is asking in a separate window. Choose Allow to see the names." }
+    switch s.names {
+    case .notAsked: return "macOS hides the network names. Press p to ask for permission. It is called location permission, but your position is never read."
+    case .refused: return "macOS hides the network names. Press p to open System Settings, turn on Location Services for wifi-doctor, then press s."
+    case .allowed, .unavailable, nil: return nil
+    }
+}
+
 // MARK: - Map
 
 private let lap = 6.0, rest = 1.5        // seconds for the packet's journey and the pause after it
@@ -325,6 +336,8 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
         let scan = s.snapshot.scan
         panel(&c, body, "Nearby networks per channel", note: s.scanning ? "scanning…" : (scan.map { "scanned " + f.string(from: $0.date) } ?? ""))
         var lines: [Line] = []
+        // Names in the scan are proof enough, whatever macOS says about the permission.
+        if scan?.hasNames != true, let hint = namesHint(s) { lines += wrap(hint, w - 4).map { [($0, .color(yellow))] } + [[("", .plain)]] }
         if let e = scan?.error { lines.append([("Scan failed: \(e)", .color(red))]) }
         else if let scan = scan, !scan.channels.isEmpty {
             let mine = s.snapshot.link?.info
@@ -340,6 +353,7 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
                     (String(repeating: "■", count: bar - Swift.min(ch.strong, bar)), .faint),
                     (isMine ? "  ← you" : "", .color(magenta, bold: true)),
                 ])
+                if scan.hasNames { lines += wrap(ch.nameList, w - 19).map { [("               " + $0, .faint)] } }
             }
             lines.append([("", .plain)])
             lines += wrap("Strong means above -70 dBm. One access point often counts several times, once for each network name it broadcasts; those don't compete with each other. Strong networks from other access points on your channel do.", w - 4).map { [($0, .faint)] }
@@ -420,6 +434,7 @@ func runDashboard(color: Bool) -> Never {
         case .char("r") where view.tab == .map: trace(monitor.state.0.trace?.destination ?? destinations[chosen])
         case .char("r"): monitor.refresh()
         case .char("s"): monitor.scan()
+        case .char("p") where view.tab == .channels: monitor.askForNames()
         case .up, .char("k"): view.scroll[view.tab.rawValue] -= 1
         case .down, .char("j"): view.scroll[view.tab.rawValue] += 1
         case .pageUp: view.scroll[view.tab.rawValue] -= 10

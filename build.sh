@@ -15,6 +15,20 @@ fi
 tmp=$(mktemp -d .build.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 printf 'let buildCommit = "%s", buildDate = "%s"\n' "$commit" "$date" > "$tmp/Version.swift"
-swiftc -O Sources/*.swift "$tmp/Version.swift" -o "$tmp/wifi-doctor"
+swiftc -O Sources/*.swift Helper/Shared.swift "$tmp/Version.swift" -o "$tmp/wifi-doctor"
+
+# The small app that may see network names. macOS ties that permission to its exact build, so it is left alone
+# as long as its own source is the same.
+source=$(cat Helper/* | shasum)
+if [ "$(cat network-names.app/Contents/Resources/source 2>/dev/null)" != "$source" ]; then
+    app=$tmp/network-names.app
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp Helper/Info.plist "$app/Contents"
+    echo "$source" > "$app/Contents/Resources/source"
+    swiftc -O Helper/*.swift -o "$app/Contents/MacOS/network-names"
+    codesign --force --sign - "$app" 2> "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
+    rm -rf network-names.app
+    mv "$app" network-names.app
+fi
 mv -f "$tmp/wifi-doctor" wifi-doctor
 echo "built $(pwd)/wifi-doctor, version $commit"

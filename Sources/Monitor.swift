@@ -17,6 +17,9 @@ struct LiveState {
     var checking = false
     var scanning = false
     var trace: Trace?
+    var names: NameAccess?       // whether macOS lets us see network names
+    var ownName: String?         // the network we are connected to
+    var asking = false           // macOS's question is on the screen
 }
 
 enum Target: CaseIterable { case gateway, internet
@@ -56,6 +59,7 @@ struct Recorder {
         state.snapshot.gateway = nil
         state.snapshot.internet = nil
         state.snapshot.dns = nil
+        state.ownName = nil
         state.snapshot.http = nil
         state.snapshot.ipv6 = nil
         state.snapshot.mtu = nil
@@ -231,6 +235,19 @@ struct Recorder {
     }
 
     mutating func setChecking(_ on: Bool) { state.checking = on }
+    /// `answered` is set when this follows the question on the screen.
+    mutating func record(names: Names, answered: Bool = false, at date: Date) {
+        if state.asking && !answered { return }
+        if state.asking {
+            state.asking = false
+            if names.access == .allowed { log(.ok, "macOS now shows network names", at: date) }
+            else if names.access != state.names { log(.info, "Network names stay hidden", at: date) }
+        }
+        state.names = names.access
+        state.ownName = names.own
+    }
+    mutating func setAsking() { state.asking = true }
+
     mutating func startScan(at date: Date) { state.scanning = true; log(.info, "Channel scan started (pings during a scan are not counted)", at: date) }
     mutating func record(scan: ScanInfo, at date: Date) {
         state.scanning = false
@@ -251,7 +268,9 @@ struct Probes {
     var http: () -> HTTPInfo = { checkHTTP() }
     var ipv6: (String) -> IPv6State = checkIPv6
     var mtu: (String) -> MTUInfo? = checkMTU
-    var scan: () -> ScanInfo = scanChannels
+    var scan: (Bool) -> ScanInfo = scanChannels        // whether to get the names too
+    var names: () -> Names = { askHelper(.names) }
+    var ask: (NameAccess) -> Void = askForNames
 }
 
 final class Monitor: @unchecked Sendable {
@@ -340,6 +359,7 @@ final class Monitor: @unchecked Sendable {
                 }
                 // These hardly ever change on one network, so they are not repeated every minute.
                 if current && all {
+                    checkNames()
                     let ipv6 = probes.ipv6(wifi), mtu = probes.mtu(ip.defaultInterface ?? wifi)
                     update { if id == checkID { $0.record(ipv6: ipv6, mtu: mtu) } }
                 }
@@ -371,7 +391,31 @@ final class Monitor: @unchecked Sendable {
         }
         guard start else { return }
         Thread.detachNewThread { [self] in
-            autoreleasepool { let result = probes.scan(); update { $0.record(scan: result, at: Date()) } }
+            autoreleasepool {
+                if state.0.names != .allowed { checkNames() }          // it may have changed in System Settings
+                let result = probes.scan(state.0.names == .allowed)
+                update { $0.record(scan: result, at: Date()) }
+                if state.0.names == .allowed && !result.hasNames { checkNames() }
+            }
+        }
+    }
+
+    private func checkNames(answered: Bool = false) {
+        autoreleasepool { let names = probes.names(); update { $0.record(names: names, answered: answered, at: Date()) } }
+    }
+
+    /// Have macOS ask for permission to see network names, and scan again once it is given.
+    func askForNames() {
+        let access = update { r -> NameAccess? in
+            guard !r.state.asking, let n = r.state.names, n == .notAsked || n == .refused else { return nil }
+            r.setAsking()
+            return n
+        }
+        guard let before = access else { return }
+        Thread.detachNewThread { [self] in
+            probes.ask(before)
+            checkNames(answered: true)
+            if state.0.names == .allowed { scan() }
         }
     }
 }

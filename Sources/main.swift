@@ -2,17 +2,16 @@
 
 import Foundation
 
-/// Hands over to update.sh, which lives next to the real program (install.sh only links to it).
+/// Hands over to update.sh in the git clone that the program was built in.
 func update() -> Never {
-    var path = [CChar](repeating: 0, count: Int(PATH_MAX)), size = UInt32(PATH_MAX)
-    if _NSGetExecutablePath(&path, &size) == 0, let real = realpath(path, nil) {
-        let script = URL(fileURLWithPath: String(cString: real)).deletingLastPathComponent().appendingPathComponent("update.sh").path
+    if let folder = programFolder() {
+        let script = folder + "/update.sh"
         if access(script, R_OK) == 0 {
             var arguments = ["/bin/sh", script, buildCommit].map { strdup($0) } + [nil]
             execv("/bin/sh", &arguments)
         }
     }
-    FileHandle.standardError.write(Data("wifi-doctor: update.sh is missing next to the program. Run it from its git clone.\n".utf8))
+    FileHandle.standardError.write(Data("wifi-doctor: update.sh is missing from the folder it was built in.\n".utf8))
     exit(1)
 }
 
@@ -44,6 +43,7 @@ if !options.isDisjoint(with: ["-h", "--help"]) {
       --version    show which version this is
 
     dashboard keys: q quit · tab or 1-4 switch view · r recheck · s scan channels · ↑↓ scroll
+    on the channels: p permission to see network names
     on the map: n next place · t type a host · r again · z zoom
     exit code for --once, --scan and --json: 2 if something is broken, otherwise 0
     """)

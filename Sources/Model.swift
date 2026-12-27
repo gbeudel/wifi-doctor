@@ -99,9 +99,11 @@ struct HTTPInfo: Equatable {
 }
 
 struct ChannelUse: Equatable {
+    struct Network: Equatable { var name: String?; let rssi: Int }
     let band: Band
     let channel: Int
-    let rssis: [Int]
+    let networks: [Network]
+    var rssis: [Int] { networks.map(\.rssi) }
     var strong: Int { rssis.filter { $0 > -70 }.count }
     var best: Int { rssis.max() ?? -100 }
 
@@ -111,6 +113,22 @@ struct ChannelUse: Equatable {
         guard let own = rssis.min(by: { abs($0 - ownRSSI) < abs($1 - ownRSSI) }) else { return 0 }
         return rssis.filter { $0 > -70 && abs($0 - own) > 3 }.count
     }
+
+    /// The names on this channel, strongest first, each with its best signal.
+    var nameList: String {
+        var seen: [String] = [], parts: [String] = []
+        for n in networks.sorted(by: { $0.rssi > $1.rssi }) {
+            guard let name = n.name, !seen.contains(name) else { continue }
+            seen.append(name)
+            parts.append("\(name) \(n.rssi)")
+        }
+        let nameless = networks.filter { $0.name == nil }.count
+        if nameless > 0 { parts.append("\(nameless) without a name") }
+        return parts.joined(separator: " · ")
+    }
+}
+extension ChannelUse {
+    init(band: Band, channel: Int, rssis: [Int]) { self.init(band: band, channel: channel, networks: rssis.map { Network(name: nil, rssi: $0) }) }
 }
 struct ScanInfo {
     var date = Date()
@@ -118,6 +136,7 @@ struct ScanInfo {
     var error: String?
     var link: LinkInfo?           // our own connection at the time of the scan
     var total: Int { channels.reduce(0) { $0 + $1.rssis.count } }
+    var hasNames: Bool { channels.contains { $0.networks.contains { $0.name != nil } } }
 }
 
 /// Link values averaged over the last seconds, so a verdict near a threshold doesn't flicker.

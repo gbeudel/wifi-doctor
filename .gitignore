@@ -1,5 +1,6 @@
 # made by build.sh
 /wifi-doctor
+/network-names.app/
 /.build.*
 # working copies made by Claude Code
 /.claude/worktrees/

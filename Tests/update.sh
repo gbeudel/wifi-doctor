@@ -10,6 +10,7 @@ mkdir "$t/tools" "$t/origin"
 cat > "$t/tools/swiftc" <<'FAKE'
 #!/bin/sh
 [ ! -e "$FAIL_BUILD" ] || exit 1
+version=/dev/null
 for a; do case "$a" in */Version.swift) version=$a ;; esac; out=$a; done
 { echo '#!/bin/sh'; echo "echo '$(cut -d'"' -f2 "$version")'"; } > "$out"; chmod +x "$out"
 FAKE
@@ -17,7 +18,7 @@ chmod +x "$t/tools/swiftc"
 PATH=$t/tools:$PATH FAIL_BUILD=$t/fail
 export PATH FAIL_BUILD
 
-cp -R "$src/Sources" "$src/build.sh" "$src/update.sh" "$src/install.sh" "$src/.gitignore" "$t/origin"
+cp -R "$src/Sources" "$src/Helper" "$src/build.sh" "$src/update.sh" "$src/install.sh" "$src/.gitignore" "$t/origin"
 cd "$t/origin" && git init -q -b main && git add . && git commit -qm "First version"
 git clone -q "$t/origin" "$t/clone" && cd "$t/clone"
 
@@ -31,12 +32,19 @@ out=$(./install.sh "$t/bin")
 says "not on your PATH" "install explains PATH"
 [ "$(cd / && "$t/bin/wifi-doctor")" = "$(head_of "$t/origin")" ] || fail "the link runs the stamped program"
 [ -z "$(git status --porcelain)" ] || fail "building leaves the clone clean"
+[ -x network-names.app/Contents/MacOS/network-names ] || fail "the helper is built"
+helper() { stat -f %i network-names.app/Contents/MacOS/network-names; }
+first=$(helper)
 
 update; [ $code = 0 ] || fail "nothing new is fine"; says "Already up to date" "nothing new"
 
 publish "Second version"
 update; [ $code = 0 ] || fail "update works"; says "Second version" "shows what changed"
 [ "$("$t/bin/wifi-doctor")" = "$(head_of "$t/origin")" ] || fail "the new version runs through the link"
+[ "$(helper)" = "$first" ] || fail "an update leaves the helper alone, or macOS forgets its permission"
+
+(cd "$t/origin" && echo "// changed" >> Helper/main.swift && git commit -qam "Helper changed")
+update; [ "$(helper)" != "$first" ] || fail "a changed helper is rebuilt"
 
 before=$(./wifi-doctor); publish "Third version"; touch "$FAIL_BUILD"
 update; [ $code = 1 ] && [ "$(./wifi-doctor)" = "$before" ] || fail "a failed build keeps the old version"
