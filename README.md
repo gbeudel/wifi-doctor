@@ -24,13 +24,14 @@ An update that can't be downloaded or built leaves the version you have in place
 - **Channels:** nearby networks per channel, to spot congestion. Press `p` to see their names, and the access points of your own network with their signal, so you can tell whether your Mac is on the nearest one.
 - **Log:** disconnects, channel changes, outages, lost packets and latency spikes, with times.
 - **Map:** follows the route to a server far away and shows it travelling over a world map.
+- **Walk:** walk through the building and find the rooms where your Mac holds on to a distant access point, or where none is close enough.
 
 | Key | Action |
 |---|---|
-| `tab`, `←` `→`, `1`-`4` | switch view |
+| `tab`, `←` `→`, `1`-`5` | switch view |
 | `r` | rerun the checks. IP, DNS and web also run every minute, and everything runs when the connection changes |
 | `s` | scan channels |
-| `p` | on the Channels tab: ask macOS for permission to see network names |
+| `p` | on the Channels and Walk tabs: ask macOS for permission to see network names |
 | `↑` `↓`, `j` `k`, page up/down | scroll |
 | `q`, `ctrl-c` | quit |
 
@@ -42,6 +43,15 @@ On the map:
 | `t` | type a host name or address to trace |
 | `r` | trace again |
 | `z` | zoom in on the route or back out |
+
+On a walk:
+
+| Key | Action |
+|---|---|
+| `w` | start or stop. The results stay on the screen |
+| `m` | measure this room: type its name, press enter and stay until the result appears, about 15 seconds |
+
+Your own signal is live. The other access points are updated about every 13 seconds, because macOS repeats old scan results when asked sooner.
 
 ## Without the dashboard
 
@@ -93,8 +103,8 @@ A location is dropped when the reply came back faster than light in fibre could 
 - Large sites answer from a data centre near you, so tracing them rarely leaves the country.
 - macOS hides network names from programs without location permission, because the networks around you give away where you are. Press `p` on the Channels tab to ask for it. wifi-doctor never reads your position. macOS gives names only to an app it started itself, so a small helper, `network-names.app`, gets them. It is rebuilt only when its own code changes, and then macOS asks again.
 - Access points need the same permission as names. A switch to another one on the same channel is noticed within a minute.
-- Wi-Fi doesn't tell a client the IP address of its access point, only the hardware address of the radio. wifi-doctor looks for a device with the same or nearly the same hardware address among those your Mac has recently spoken to. `~` marks such a likely match. There is none if the access point is managed on another network, as is common in offices.
+- Wi-Fi doesn't tell a client the IP address of its access point, only the hardware address of the radio. wifi-doctor looks for a device with the same or nearly the same hardware address among those your Mac has recently spoken to. `~` marks such a likely match. There is none if the access point is managed on another network, as is common in offices. On macOS 27 the system gave wifi-doctor an empty list of those devices when tested, so there you see only the hardware address.
 
 ## Code
 
-`Sources/Model.swift` holds the thresholds and diagnosis rules, `Probes.swift` the measurements, `Monitor.swift` the live collection, `Names.swift` the network names, `AccessPoints.swift` the access points, `PathChecks.swift` the IPv6 and MTU checks, `Trace.swift` and `Geo.swift` the route and where its routers are, `Dashboard.swift`, `Map.swift` and `Terminal.swift` the screen, `Report.swift` the plain outputs. `./build.sh` builds without installing. `Helper/` is the app that may see network names. Run `./test.sh` for the tests, or `./test.sh --show` to see the dashboard on a few broken networks. The coastline in `Coastline.swift` is made by `Tools/coastline.py` from [Natural Earth](https://www.naturalearthdata.com) data, which is in the public domain.
+`Sources/Model.swift` holds the thresholds and diagnosis rules, `Probes.swift` the measurements, `Monitor.swift` the live collection, `Names.swift` the network names, `AccessPoints.swift` the access points, `Walk.swift` the walk, `PathChecks.swift` the IPv6 and MTU checks, `Trace.swift` and `Geo.swift` the route and where its routers are, `Dashboard.swift`, `Map.swift` and `Terminal.swift` the screen, `Report.swift` the plain outputs. `./build.sh` builds without installing. `Helper/` is the app that may see network names. Run `./test.sh` for the tests, or `./test.sh --show` to see the dashboard on a few broken networks. The coastline in `Coastline.swift` is made by `Tools/coastline.py` from [Natural Earth](https://www.naturalearthdata.com) data, which is in the public domain.

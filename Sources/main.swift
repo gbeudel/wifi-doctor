@@ -42,8 +42,9 @@ if !options.isDisjoint(with: ["-h", "--help"]) {
       --update     get the latest version and rebuild
       --version    show which version this is
 
-    dashboard keys: q quit · tab or 1-4 switch view · r recheck · s scan channels · ↑↓ scroll
+    dashboard keys: q quit · tab or 1-5 switch view · r recheck · s scan channels · ↑↓ scroll
     on the channels: p permission to see network names
+    on the walk: w start or stop · m measure a room
     on the map: n next place · t type a host · r again · z zoom
     exit code for --once, --scan and --json: 2 if something is broken, otherwise 0
     """)

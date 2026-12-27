@@ -443,6 +443,66 @@ let moved = play(16) { net in
 }
 expect(moved.last?.title.contains("(198.51.100.1) is not answering") == true && !moved.contains { $0.at > 8 && $0.title == "healthy" }, "a dead new network is never called healthy: \(moved)")
 
+// MARK: Walk
+
+let ours = heardAP(.ghz5, 36, -52, "44:51", mine: true), faint = heardAP(.ghz5, 36, -82, "44:51", mine: true)
+expect(identify("02:22:44:10:20:30", among: [Neighbour(ip: "192.0.2.4", mac: [0, 0x22, 0x44, 0x0f, 0x20, 0x30])]).ipText == "~192.0.2.4", "radios counted in the fourth byte")
+expect(identify("02:22:44:40:20:30", among: [Neighbour(ip: "192.0.2.4", mac: [0, 0x22, 0x44, 0x0f, 0x20, 0x30])]).ip == nil, "but not another device of the same maker")
+expect(Walk.verdict(.init(rssi: -52, list: [ours])).level == .ok && Walk.verdict(.init(rssi: nil, list: [])).text == "no connection", "a good room, and no connection")
+expect(Walk.verdict(.init(rssi: -74, list: [nearer5, far])).text == "should be on ~192.0.2.9 (-50 dBm)", "holding on to a distant access point")
+expect(Walk.verdict(.init(rssi: -82, list: [faint])) == (.bad, "no access point is close enough"), "a room without coverage")
+do {
+    var r = Recorder()
+    let weak = with { link(&$0) { $0.rssi = -74 } }.link!
+    func scan(_ start: Double, _ list: [HeardAP]) {
+        r.startScan(quiet: true, at: t0 + start)
+        r.record(scan: ScanInfo(date: t0 + start + 2, accessPoints: list), quiet: true, at: t0 + start + 2)
+    }
+    r.mark("nowhere", at: t0)
+    expect(r.state.walk == nil, "no room without a walk")
+    r.startWalk(at: t0)
+    for i in 0..<60 { r.record(link: i < 30 ? up : weak, at: t0 + Double(i)) }
+    r.mark("  Kitchen\u{1B}[2J ", at: t0 + 1); r.mark("   ", at: t0 + 1)
+    scan(0.5, [ours])
+    expect(r.state.walk!.places.count == 1 && r.state.walk!.places[0].result == nil && !r.state.walk!.places[0].name.contains("\u{1B}"), "a scan that began before the room was marked doesn't count")
+    scan(13, [ours])
+    expect(r.state.walk!.places[0].result?.list == [ours], "the next one does")
+    r.mark("Attic", at: t0 + 32)
+    scan(33, [])
+    expect(r.state.walk!.places[1].result == nil && r.state.walk!.list == [ours], "a failed scan is skipped")
+    scan(46, [nearer5, far])
+    expect(r.state.walk!.places[1].result?.rssi == -74, "the signal while standing there: \(String(describing: r.state.walk!.places[1].result?.rssi))")
+    r.mark("Garden", at: t0 + 59)
+    r.endWalk(at: t0 + 60); r.endWalk(at: t0 + 61)
+    let c = r.state.walk!.conclusion
+    expect(c.hasPrefix("2 places measured.") && c.contains("held on to a distant access point in: Attic.") && !c.contains("Garden"), "conclusion: \(c)")
+    expect(r.state.events.filter { $0.text.contains("scan") }.isEmpty && r.state.events.filter { $0.text.hasPrefix("Walk: ") }.count == 1, "a walk logs its result, not its scans")
+    scan(70, [ours])
+    expect(r.state.walk!.list == [nearer5, far], "a scan after the walk doesn't change it")
+    var none = Walk(started: t0); none.ended = t0
+    expect(none.conclusion.hasPrefix("No places were measured"), "nothing measured")
+}
+do {
+    let lock = NSLock(); var scans = 0
+    func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
+    var answer = NameAccess.refused
+    var probes = Probes(link: { up }, scan: { _ in locked { scans += 1 }; return ScanInfo(channels: [ChannelUse(band: .ghz5, channel: 36, rssis: [-52])], accessPoints: [ours]) },
+                        names: { locked { Names(access: answer) } })
+    probes.neighbours = { _ in [] }; probes.walkPause = 0.05
+    let m = Monitor(probes)
+    m.scan(); usleep(200_000); m.toggleWalk()
+    expect(m.state.0.walk == nil, "a walk needs the permission")
+    locked { answer = .allowed }
+    m.scan(); usleep(200_000)
+    let before = locked { scans }
+    m.toggleWalk(); usleep(100_000); m.mark("Hall"); usleep(400_000)
+    expect(locked { scans } > before + 2 && m.state.0.walk?.places.first?.result != nil, "a walk keeps scanning")
+    m.toggleWalk(); usleep(200_000)
+    let after = locked { scans }
+    usleep(300_000)
+    expect(locked { scans } == after && m.state.0.walk?.active == false, "and stops")
+}
+
 // MARK: Drawing
 
 func live(_ s: Snapshot, seconds: Int = 90) -> LiveState {
@@ -486,6 +546,35 @@ for (name, s) in scenes {
                 }
             }
         }
+    }
+}
+func walking(_ list: [HeardAP], ended: Bool = false) -> LiveState {
+    var weak = distant("0:11:22:33:44:51"); link(&weak) { $0.rssi = -74 }
+    var l = live(weak); l.names = .allowed
+    var w = Walk(started: t0 + 10); w.list = list
+    for a in list { w.heard[a.ap.bssid] = [0, 13, 26].map { .init(date: t0 + 20 + $0, rssi: a.rssi) } }
+    w.places = [.init(name: "Kitchen", since: t0 + 12, result: .init(rssi: -52, list: [ours])), .init(name: "Attic", since: t0 + 60, result: nil)]
+    if ended { w.ended = t0 + 85 }
+    l.walk = w; return l
+}
+for (w, h) in [(1, 1), (72, 24), (80, 24), (100, 30), (300, 90)] { for list in [[], [nearer5, far]] { for ended in [false, true] { for typed in [nil, "", String(repeating: "x", count: 80)] {
+    var v = ViewState(); v.tab = .walk; v.input = typed
+    let c = render(walking(list, ended: ended), &v, w, h, t0 + 90), lines = (0..<h).map { c.text($0) }
+    expect(lines.count == h && lines.allSatisfy { $0.count == w }, "walk \(w)x\(h) has the right size")
+    if w > 1 { expect(lines[1].hasPrefix("╭") && lines[h - 2].hasSuffix("╯"), "walk \(w)x\(h) keeps its frame") }
+} } } }
+do {
+    let on = screen(walking([nearer5, far]), 100, 30, .walk).0
+    expect(on.contains("Your Mac holds on: ~192.0.2.9 is") && on.contains("measuring, stay here") && on.contains("✓ Kitchen") && on.contains("← you") && on.contains("m measure a room"), "during a walk")
+    let off = screen(walking([nearer5, far], ended: true), 100, 30, .walk).0
+    expect(off.contains("1 place measured. The signal is fine") && off.contains("not measured") && off.contains("w start"), "after it")
+    var l = walking([nearer5, far]); l.snapshot.ap = nearer5.ap
+    expect(!screen(l, 100, 30, .walk).0.contains("holds on"), "a switch shows before the next scan")
+    l = live(healthy()); l.names = .notAsked
+    expect(screen(l, 80, 24, .walk).0.contains("Press p to ask"), "a walk needs the permission too")
+    for w in [72, 80, 100] {
+        let title = screen(live(everythingWrong), w, 24, .walk).0.components(separatedBy: "\n")[0]
+        expect(title.contains(" 5 Walk ") && title.contains("problems") && title.contains("wifi-doctor") == (w == 100), "the title bar fits at \(w): \(title)")
     }
 }
 expect(screen(live(healthy()), 80, 24).0.contains("✓ healthy"), "healthy title")

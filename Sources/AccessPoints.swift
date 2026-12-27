@@ -40,7 +40,8 @@ func identify(_ bssid: String, among neighbours: [Neighbour]) -> AccessPoint {
     let near = neighbours.compactMap { n -> (ip: String, distance: Int)? in
         // Extra networks on one radio often differ in the first byte, marked with the "locally administered" bit.
         guard n.mac[1] == b[1], n.mac[2] == b[2], n.mac[0] == b[0] || b[0] & 2 != 0 else { return nil }
-        let distance = abs(low(n.mac) - low(b))
+        // Ubiquiti counts its radios in the fourth byte and keeps the last two; most others count in the last one.
+        let distance = n.mac[4] == b[4] && n.mac[5] == b[5] ? abs(n.mac[3] - b[3]) : abs(low(n.mac) - low(b))
         return distance <= 16 ? (n.ip, distance + (n.mac[0] == b[0] ? 0 : 1)) : nil
     }
     guard let best = near.map(\.distance).min() else { return ap }
