@@ -64,7 +64,7 @@ It works outwards from the radio and reports the first broken layer, not the fai
 |---|---|
 | Signal | fair below -67 dBm, weak below -75 dBm |
 | SNR | below 25 dB, failing below 15 dB |
-| Router ping | 2 or more packets lost and over 2%, median over 20 ms, or jitter over 10 ms, unless the internet ping is clean: the Wi-Fi is the problem |
+| Router ping | 2 or more packets lost and over 2%, median over 20 ms, or jitter over 10 ms, unless the internet ping is clean: the Wi-Fi is the problem. Loss counts only if internet pings get lost too, because many routers limit how much ping they answer |
 | Internet ping (1.1.1.1) | same loss rule, median over 80 ms, or jitter over 20 ms. If the router is fine, the problem is upstream |
 | DNS | uncached lookup over 300 ms, or a server that doesn't answer |
 | Web | `captive.apple.com` returns something other than Apple's page: a login page |

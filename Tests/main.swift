@@ -83,6 +83,10 @@ let shaky = PingStats([burst(0, Array(repeating: 4, count: 160) + Array(repeatin
 diagnosis("real jitter", with { $0.gateway = shaky; $0.internet = shaky }, [(.bad, "Unstable link to the router")])
 diagnosis("router slow to answer ping", with { $0.gateway = stats(45) }, [])
 expect(gatewayHealth(with { $0.gateway = stats(45) }) == .sluggish, "slow router with a clean internet is not a fault")
+let limited = PingStats([burst(0, Array(repeating: 4, count: 80) + Array(repeating: 30, count: 20), sent: 240)])
+diagnosis("router limits ping", with { $0.gateway = limited; $0.gatewayDropouts = 6 }, [])
+expect(gatewayHealth(with { $0.gateway = limited; $0.internet = shaky }) == .sluggish, "no packet is lost behind the router, so it isn't the Wi-Fi")
+expect(gatewayHealth(with { $0.gateway = dead }) == .filtered && gatewayHealth(with { $0.gateway = limited; $0.internet = nil }) == .poor, "silent router with a clean internet, and nothing to compare with")
 diagnosis("bad Wi-Fi and a far worse uplink", with { $0.gateway = shaky; $0.internet = stats(900, lost: 5) }, [(.bad, "Unstable link"), (.warn, "clearly worse than the router")])
 diagnosis("dead Wi-Fi hidden by Ethernet", with { $0.ip!.defaultInterface = "en7"; $0.gateway = dead; $0.internet = dead; $0.gatewayEverAnswered = false; $0.internetEverAnswered = false },
           [(.bad, "is not answering"), (.warn, "en7")])

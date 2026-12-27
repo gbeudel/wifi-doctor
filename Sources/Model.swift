@@ -218,9 +218,11 @@ func internetHealth(_ s: Snapshot) -> PingHealth {
 func gatewayHealth(_ s: Snapshot) -> PingHealth {
     guard let p = s.gateway, p.enough else { return .unknown }
     let net = internetHealth(s)
+    // Internet pings cross the same radio and the same router. If none of those get lost, the router limits ping.
+    if let i = s.internet, i.enough, !i.down, !i.lossy, p.lossy || p.down { return p.received == 0 ? .filtered : .sluggish }
     if p.down { return !s.gatewayEverAnswered && (s.internetEverAnswered || net == .filtered) ? .filtered : .down }
     guard p.lossy || p.median > 20 || p.jitter > 10 else { return .good }
-    // Internet pings cross the same radio and the same router. If those are clean, neither is at fault.
+    // The same goes for slow replies: if the internet pings are clean, neither is at fault.
     if net == .good, let i = s.internet, i.jitter <= 10 { return .sluggish }
     return .poor
 }
@@ -307,7 +309,7 @@ func diagnose(_ s: Snapshot) -> [Finding] {
         switch gw {
         case .down: add(.bad, "The router (\(ip.router ?? "?")) is not answering. The problem is on the local network: the Wi-Fi link, the AP, or the router itself.")
         case .poor: add(.bad, "Unstable link to the router (\(numbers(p))), so the local Wi-Fi is the problem: interference, congestion, weak signal or a busy AP.")
-        case .sluggish: add(.info, "The router answers ping slowly or irregularly, but traffic through it is fine. Many routers give ping low priority.")
+        case .sluggish where net == .good: add(.info, "The router answers ping slowly or irregularly, but traffic through it is fine. Many routers give ping low priority.")
         case .filtered where net != .down: add(.info, "The router ignores ping but traffic passes through it. Many routers are set up that way.")
         default: break
         }
@@ -329,8 +331,10 @@ func diagnose(_ s: Snapshot) -> [Finding] {
         }
     }
     if gw == .down || net == .down { return sorted() }
-    if gw != .poor && s.gatewayDropouts >= 3 {
-        add(.warn, "The router stopped answering for a moment \(s.gatewayDropouts) times in the last 5 minutes, enough to interrupt calls. The Log shows when.")
+    // An interruption of the Wi-Fi hits the internet pings too. If only the router misses some, it limits ping.
+    let routerDropouts = (s.internet?.received ?? 0) > 0 ? min(s.gatewayDropouts, s.internetDropouts) : s.gatewayDropouts
+    if gw != .poor && routerDropouts >= 3 {
+        add(.warn, "The router stopped answering for a moment \(routerDropouts) times in the last 5 minutes, enough to interrupt calls. The Log shows when.")
     } else if gw != .poor && net != .poor && s.internetDropouts >= 3 {
         add(.warn, "The internet dropped out for a moment \(s.internetDropouts) times in the last 5 minutes, enough to interrupt calls. The Log shows when.")
     }
