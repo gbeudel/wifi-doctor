@@ -1,0 +1,6 @@
+# made by build.sh
+/wifi-doctor
+/.build.*
+# working copies made by Claude Code
+/.claude/worktrees/
+.DS_Store
