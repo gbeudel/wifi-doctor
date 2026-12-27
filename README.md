@@ -3,7 +3,7 @@
 A small terminal app for macOS that finds out **where** a Wi-Fi problem is: the radio link, the local network, the internet uplink, DNS or a login page. It needs no sudo and no dependencies.
 
 ```sh
-git clone https://github.com/gbeudel/wifi-doctor.git
+git clone https://github.com/gitglennoo/wifi-doctor.git
 cd wifi-doctor
 ./install.sh           # builds it and links it into ~/.local/bin; needs only the Xcode command line tools
 wifi-doctor            # live dashboard, at least 72×24
