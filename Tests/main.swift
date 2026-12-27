@@ -146,6 +146,48 @@ do {
     expect(locked { scans } == [false, true, true] && m.state.0.names == .allowed, "still allowed as long as names come in")
 }
 
+// MARK: Access points
+
+let table = parseNeighbours("""
+? (192.0.2.1) at 0:11:22:33:44:50 on en0 ifscope [ethernet]
+? (192.0.2.7) at (incomplete) on en0 ifscope [ethernet]
+router.example (192.0.2.9) at 0:11:22:33:45:10 on en0 ifscope [ethernet]
+? (192.0.2.20) at a0:b1:c2:0:0:5 on en0 ifscope [ethernet]
+? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]
+""")
+expect(table.map(\.ip) == ["192.0.2.1", "192.0.2.9", "192.0.2.20"], "the neighbour table: \(table.map(\.ip))")
+expect(parseMAC("0:11:22:33:44:5f") == [0, 0x11, 0x22, 0x33, 0x44, 0x5F] && parseMAC("0:11:22:33:44") == nil && parseMAC("0:11:22:33:44:zz") == nil && parseMAC("0:11:22:33:44:155") == nil, "hardware addresses")
+func ip(_ bssid: String, _ n: [Neighbour] = table) -> String? { identify(bssid, among: n).ipText }
+expect(ip("00:11:22:33:44:50") == "192.0.2.1" && ip("0:11:22:33:44:52") == "~192.0.2.1", "the same and a similar address")
+expect(ip("02:11:22:33:44:51") == "~192.0.2.1" && ip("04:11:22:33:44:51") == nil, "an extra network on the same radio, and another maker")
+expect(ip("00:11:22:33:45:0e") == "~192.0.2.9" && ip("00:11:22:33:46:50") == nil, "the nearest, and none that is close enough")
+expect(ip("00:11:22:33:44:54", [Neighbour(ip: "192.0.2.2", mac: [0, 17, 34, 51, 68, 0x50]), Neighbour(ip: "192.0.2.3", mac: [0, 17, 34, 51, 68, 0x58])]) == nil, "no guess between two equally close ones")
+expect(identify("0:11:22:33:44:52", among: []).bssid == "00:11:22:33:44:52" && identify("junk\u{1B}[2J", among: table).ip == nil && !identify("junk\u{1B}[2J", among: table).bssid.contains("\u{1B}"), "written the usual way, and safe for the screen")
+
+func heardAP(_ band: Band, _ channel: Int, _ rssi: Int, _ last: String, mine: Bool = false) -> HeardAP { HeardAP(ap: identify("00:11:22:33:" + last, among: table), band: band, channel: channel, rssi: rssi, mine: mine) }
+let far = heardAP(.ghz5, 36, -74, "44:51", mine: true), nearer5 = heardAP(.ghz5, 100, -50, "45:11"), nearer2 = heardAP(.ghz2, 6, -45, "45:12")
+let seen = accessPoints(Names(access: .allowed, own: "Home", ownBSSID: "0:11:22:33:44:51", networks: [
+    Heard(band: 2, channel: 36, rssi: -74, name: "Home", bssid: "00:11:22:33:44:51"), Heard(band: 2, channel: 100, rssi: -50, name: "Home", bssid: "0:11:22:33:45:11"),
+    Heard(band: 2, channel: 100, rssi: -40, name: "Other", bssid: "0:11:22:33:45:13"), Heard(band: 1, channel: 1, rssi: -40, name: nil, bssid: nil)]), table)
+expect(seen == [nearer5, far], "only our own network, strongest first, and which one is ours")
+expect(nearerAP([nearer2, nearer5, far])?.nearer == nearer5, "a nearer access point on the same band")
+expect(nearerAP([nearer2, far]) == nil, "louder on 2.4 GHz only is no reason to move")
+expect(nearerAP([nearer5, heardAP(.ghz5, 36, -60, "44:51", mine: true)]) == nil && nearerAP([heardAP(.ghz5, 100, -66, "45:11"), far]) == nil, "not when ours is fine, or the other hardly better")
+expect(nearerAP([nearer5]) == nil && nearerAP([]) == nil, "not when we don't know which one is ours")
+func distant(_ now: String?) -> Snapshot { with { $0.ap = now.map { identify($0, among: table) }; $0.scan = ScanInfo(channels: [], accessPoints: [nearer5, far], link: $0.link!.info) } }
+diagnosis("a nearer access point", distant("0:11:22:33:44:51"), [(.warn, "while ~192.0.2.9 of the same network is much stronger (-50 dBm, channel 100)")])
+diagnosis("already switched since the scan", distant("0:11:22:33:45:11"), [])
+do {
+    var r = Recorder()
+    func at(_ bssid: String?) { r.record(names: Names(access: .allowed, own: "Home", ownBSSID: bssid), neighbours: table, at: Date()) }
+    at("0:11:22:33:44:51"); at("0:11:22:33:44:51")
+    expect(r.state.snapshot.ap?.ip == "192.0.2.1" && r.state.events.isEmpty, "the access point is known")
+    at("0:11:22:33:45:11")
+    expect(r.state.events.last?.text == "Switched to another access point: ~192.0.2.9, was ~192.0.2.1", "a switch is logged: \(r.state.events.last?.text ?? "nothing")")
+    at(nil)
+    expect(r.state.snapshot.ap == nil && r.state.events.count == 1, "nothing is left when it can't be read")
+}
+
 // MARK: Largest packet
 
 func path(_ limit: Int, reports: Bool, hint: Bool = true) -> (Int) -> LargePing { { $0 <= limit ? .answered : (reports ? .tooBig(hint ? limit : nil) : .lost) } }
@@ -480,6 +522,17 @@ expect(channels(ScanInfo(channels: [named]), .notAsked).contains("Home -48 · Gu
 expect(channels(bare, .notAsked).contains("Press p to ask") && channels(nil, .notAsked).contains("Press p to ask"), "how to get names")
 expect(channels(bare, .notAsked, asking: true).contains("Choose Allow") && channels(bare, .refused).contains("System Settings"), "while asking, and after a refusal")
 expect(!channels(bare, .allowed).contains("hides") && !channels(bare, .unavailable).contains("hides") && !channels(bare, nil).contains("hides"), "no hint when it wouldn't help")
+do {
+    var l = live(distant("0:11:22:33:44:51")); l.ownName = "Home"
+    let overview = screen(l, 80, 24).0
+    expect(overview.contains("~192.0.2.1") && overview.contains("Home"), "the overview names the network and the access point at 80x24")
+    l.snapshot.scan!.channels = [ChannelUse(band: .ghz5, channel: 36, rssis: [-74])]
+    var v = ViewState(); v.tab = .channels
+    let c = render(l, &v, 80, 24, t0 + 90), text = (0..<24).map { c.text($0) }.joined(separator: "\n")
+    expect(text.contains("Access points of Home") && text.contains("-50 dBm  5 GHz ch 100   00:11:22:33:45:11  ~192.0.2.9") && text.contains("← you"), "the list of access points")
+    l.snapshot.ap = nil
+    expect(!screen(l, 80, 24).0.contains("AP  "), "no row without an access point")
+}
 let cramped = screen(live(with { $0.ipv6 = .broken; $0.mtu = MTUInfo(interface: "en0", link: 1500, path: 1420, silent: true) }), 80, 24).0
 expect(cramped.contains("offered, but broken") && cramped.contains("1420, larger ones lost"), "problems stay visible when there is little room")
 expect(small.contains("DNS  "), "the DNS row fits at 80x24")

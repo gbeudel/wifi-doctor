@@ -124,12 +124,24 @@ private func linkPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState) {
     let barW = i.w - 12, filled = Swift.max(0, Swift.min(barW, Int((Double(l.rssi + 90) / 50 * Double(barW)).rounded())))
     c.put(i.x + 12, i.y + 1, String(repeating: "━", count: filled), .color(tint(signal.level), bold: true))
     c.put(i.x + 12 + filled, i.y + 1, String(repeating: "─", count: Swift.max(0, barW - filled)), .faint)
-    field(&c, i, 2, "SNR", l.snr.map { "\($0) dB (noise \(l.noise))" } ?? "not reported", l.snr.map(snrLevel) ?? .info)
-    field(&c, i, 3, "Channel", l.channelText, l.band == .ghz2 ? .warn : .ok)
-    field(&c, i, 4, "Rate", l.txRate <= 0 ? "not reported" : "\(Int(l.txRate)) Mbps", rateLevel(l.txRate))
-    field(&c, i, 5, "Mode", phyName(l.phy), .info)
-    field(&c, i, 6, "Security", securityName(l.security), securityLevel(l.security))
-    field(&c, i, 7, "Network", l.ssid ?? s.ownName ?? "name hidden by macOS", .info)
+    var rows: [(label: String, value: String, level: Level?)] = [
+        ("SNR", l.snr.map { "\($0) dB (noise \(l.noise))" } ?? "not reported", l.snr.map(snrLevel) ?? .info),
+        ("Channel", l.channelText, l.band == .ghz2 ? .warn : .ok),
+        ("Rate", l.txRate <= 0 ? "not reported" : "\(Int(l.txRate)) Mbps", rateLevel(l.txRate)),
+    ]
+    let name = l.ssid ?? s.ownName
+    if let ap = s.snapshot.ap { rows.append(("AP", ap.ipText.map { $0 + (ap.ip == s.snapshot.ip?.router ? " (router)" : "") } ?? ap.bssid, .info)) }
+    if let n = name { rows.append(("Network", n, .info)) }
+    rows += [("Mode", phyName(l.phy), .info), ("Security", securityName(l.security), securityLevel(l.security))]
+    if name == nil { rows.append(("Network", "name hidden by macOS", .info)) }
+    for (n, row) in fitting(rows, i.h - 2).enumerated() { field(&c, i, n + 2, row.label, row.value, row.level) }
+}
+
+/// With too little room, leaves out the last rows that are fine, never one with a problem.
+private func fitting(_ rows: [(label: String, value: String, level: Level?)], _ room: Int) -> [(label: String, value: String, level: Level?)] {
+    var rows = rows
+    while rows.count > Swift.max(0, room) { rows.remove(at: rows.lastIndex { $0.level == .ok || $0.level == .info } ?? rows.count - 1) }
+    return rows
 }
 
 private func connectionPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState) {
@@ -161,11 +173,7 @@ private func connectionPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState) {
     for server in snap.dns?.servers ?? [] {
         rows.append(("", (server.ok ? String(format: "%.0f ms  ", server.ms) : "no answer  ") + clean(server.server), server.ok ? .ok : .warn))
     }
-    // Too little room: leave out the last rows that are fine, never one with a problem.
-    while rows.count > i.h {
-        rows.remove(at: rows.lastIndex { $0.level == .ok || $0.level == .info } ?? rows.count - 1)
-    }
-    for (n, row) in rows.enumerated() { field(&c, i, n, row.label, row.value, row.level) }
+    for (n, row) in fitting(rows, i.h).enumerated() { field(&c, i, n, row.label, row.value, row.level) }
 }
 
 private func signalPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState, _ now: Date) {
@@ -341,6 +349,16 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
         if let e = scan?.error { lines.append([("Scan failed: \(e)", .color(red))]) }
         else if let scan = scan, !scan.channels.isEmpty {
             let mine = s.snapshot.link?.info
+            if !scan.accessPoints.isEmpty {
+                lines.append([("Access points of \(s.ownName ?? "your network")", .strong)])
+                for a in scan.accessPoints {
+                    let place = a.ap.ipText.map { $0 + (a.ap.ip == s.snapshot.ip?.router ? " (router)" : "") } ?? ""
+                    lines.append([(String(format: "%4d dBm  ", a.rssi) + (a.band.name + " ch \(a.channel)").padding(toLength: 15, withPad: " ", startingAt: 0) + a.ap.bssid + "  ", a.mine ? .strong : .plain),
+                                  (place, a.mine ? .strong : .plain), (a.mine ? "  ← you" : "", .color(magenta, bold: true))])
+                }
+                if scan.accessPoints.contains(where: { $0.ap.ip != nil && !$0.ap.exact }) { lines += wrap("~ is the device with nearly the same hardware address, most likely the access point.", w - 4).map { [($0, .faint)] } }
+                lines.append([("", .plain)])
+            }
             lines.append([("Band      Ch   Best      Strong  All", .faint)])
             for ch in scan.channels {
                 let isMine = mine.map { $0.band == ch.band && $0.channel == ch.channel } ?? false

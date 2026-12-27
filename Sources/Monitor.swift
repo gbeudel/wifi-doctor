@@ -60,6 +60,7 @@ struct Recorder {
         state.snapshot.internet = nil
         state.snapshot.dns = nil
         state.ownName = nil
+        state.snapshot.ap = nil
         state.snapshot.http = nil
         state.snapshot.ipv6 = nil
         state.snapshot.mtu = nil
@@ -106,6 +107,7 @@ struct Recorder {
                 let bands = o.band == n.band ? n.band.name : "\(o.band.name) → \(n.band.name)"
                 log(.warn, "Moved from channel \(o.channel) (\(o.rssi) dBm) to \(n.channel) (\(n.rssi) dBm), \(bands)", at: date)
                 steadySince = date
+                recheck = true
             }
         case (nil, nil):
             if old != new { log(.bad, { if case .off = new { return "Wi-Fi is off" } else { return "Not connected" } }(), at: date) }
@@ -236,7 +238,7 @@ struct Recorder {
 
     mutating func setChecking(_ on: Bool) { state.checking = on }
     /// `answered` is set when this follows the question on the screen.
-    mutating func record(names: Names, answered: Bool = false, at date: Date) {
+    mutating func record(names: Names, neighbours: [Neighbour] = [], answered: Bool = false, at date: Date) {
         if state.asking && !answered { return }
         if state.asking {
             state.asking = false
@@ -245,6 +247,11 @@ struct Recorder {
         }
         state.names = names.access
         state.ownName = names.own
+        let ap = names.ownBSSID.map { identify($0, among: neighbours) }
+        if let old = state.snapshot.ap, let new = ap, old.bssid != new.bssid {
+            log(.info, "Switched to another access point: \(new.ipText ?? new.bssid), was \(old.ipText ?? old.bssid)", at: date)
+        }
+        state.snapshot.ap = ap
     }
     mutating func setAsking() { state.asking = true }
 
@@ -271,6 +278,7 @@ struct Probes {
     var scan: (Bool) -> ScanInfo = scanChannels        // whether to get the names too
     var names: () -> Names = { askHelper(.names) }
     var ask: (NameAccess) -> Void = askForNames
+    var neighbours: (String) -> [Neighbour] = readNeighbours
 }
 
 final class Monitor: @unchecked Sendable {
@@ -358,8 +366,8 @@ final class Monitor: @unchecked Sendable {
                     return true
                 }
                 // These hardly ever change on one network, so they are not repeated every minute.
+                if current && (all || state.0.names == .allowed) { checkNames() }       // the access point can change any time
                 if current && all {
-                    checkNames()
                     let ipv6 = probes.ipv6(wifi), mtu = probes.mtu(ip.defaultInterface ?? wifi)
                     update { if id == checkID { $0.record(ipv6: ipv6, mtu: mtu) } }
                 }
@@ -401,7 +409,11 @@ final class Monitor: @unchecked Sendable {
     }
 
     private func checkNames(answered: Bool = false) {
-        autoreleasepool { let names = probes.names(); update { $0.record(names: names, answered: answered, at: Date()) } }
+        autoreleasepool {
+            let names = probes.names()
+            let neighbours = names.ownBSSID == nil ? [] : probes.neighbours(state.0.snapshot.link?.interface ?? "en0")
+            update { $0.record(names: names, neighbours: neighbours, answered: answered, at: Date()) }
+        }
     }
 
     /// Have macOS ask for permission to see network names, and scan again once it is given.

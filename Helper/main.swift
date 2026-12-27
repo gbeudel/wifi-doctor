@@ -1,4 +1,4 @@
-// network-names.app: tells wifi-doctor the names of the networks around. macOS hides those from programs
+// network-names.app: tells wifi-doctor the names and addresses of the networks around. macOS hides those from programs
 // without location permission, because they give away where you are. Only an app that macOS itself started can
 // get that permission, so a program in a terminal can't. The position itself is never read.
 //
@@ -26,7 +26,9 @@ final class Helper: NSObject, CLLocationManagerDelegate {
     func finish(_ access: NameAccess) -> Never {
         var names = Names(access: access)
         if access == .allowed {
-            names.own = CWWiFiClient.shared().interface()?.ssid()
+            let i = CWWiFiClient.shared().interface()
+            names.own = i?.ssid()
+            names.ownBSSID = i?.bssid()
             if task == .scan { names.networks = try? hearNetworks() }
         }
         if let data = try? JSONEncoder().encode(names) { FileHandle.standardOutput.write(data) }
