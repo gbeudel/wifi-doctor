@@ -16,6 +16,10 @@ struct LiveState {
     var logged = 0               // events ever logged, including dropped ones
     var checking = false
     var scanning = false
+    var trace: Trace?
+    var names: NameAccess?       // whether macOS lets us see network names
+    var ownName: String?         // the network we are connected to
+    var asking = false           // macOS's question is on the screen
 }
 
 enum Target: CaseIterable { case gateway, internet
@@ -55,7 +59,10 @@ struct Recorder {
         state.snapshot.gateway = nil
         state.snapshot.internet = nil
         state.snapshot.dns = nil
+        state.ownName = nil
         state.snapshot.http = nil
+        state.snapshot.ipv6 = nil
+        state.snapshot.mtu = nil
         state.snapshot.scan = nil
     }
 
@@ -217,7 +224,30 @@ struct Recorder {
         }
     }
 
+    mutating func record(ipv6: IPv6State, mtu: MTUInfo?) { state.snapshot.ipv6 = ipv6; state.snapshot.mtu = mtu }
+
+    mutating func record(trace: Trace, at date: Date) {
+        let old = state.trace
+        state.trace = trace
+        if trace.status != .running && (old?.status == .running || old?.started != trace.started) {
+            log(trace.status == .reached ? .info : .warn, "Route: " + trace.summary, at: date)
+        }
+    }
+
     mutating func setChecking(_ on: Bool) { state.checking = on }
+    /// `answered` is set when this follows the question on the screen.
+    mutating func record(names: Names, answered: Bool = false, at date: Date) {
+        if state.asking && !answered { return }
+        if state.asking {
+            state.asking = false
+            if names.access == .allowed { log(.ok, "macOS now shows network names", at: date) }
+            else if names.access != state.names { log(.info, "Network names stay hidden", at: date) }
+        }
+        state.names = names.access
+        state.ownName = names.own
+    }
+    mutating func setAsking() { state.asking = true }
+
     mutating func startScan(at date: Date) { state.scanning = true; log(.info, "Channel scan started (pings during a scan are not counted)", at: date) }
     mutating func record(scan: ScanInfo, at date: Date) {
         state.scanning = false
@@ -236,7 +266,11 @@ struct Probes {
     var burst: (String, String) -> PingSample = { ping($0, via: $1, count: 4) }
     var dns: ([String]) -> DNSInfo = checkDNS
     var http: () -> HTTPInfo = { checkHTTP() }
-    var scan: () -> ScanInfo = scanChannels
+    var ipv6: (String) -> IPv6State = checkIPv6
+    var mtu: (String) -> MTUInfo? = checkMTU
+    var scan: (Bool) -> ScanInfo = scanChannels        // whether to get the names too
+    var names: () -> Names = { askHelper(.names) }
+    var ask: (NameAccess) -> Void = askForNames
 }
 
 final class Monitor: @unchecked Sendable {
@@ -245,7 +279,7 @@ final class Monitor: @unchecked Sendable {
     private var recorder = Recorder()
     private var version = 0
     private var forceChecks = false
-    private var checkID = 0
+    private var checkID = 0, traceID = 0
     private let wake = DispatchSemaphore(value: 0)
 
     init(_ probes: Probes = Probes()) { self.probes = probes }
@@ -299,7 +333,7 @@ final class Monitor: @unchecked Sendable {
                     if !settled { return 1 }
                     if changed || !busy && (forced || abs(Date().timeIntervalSince(lastFull)) > 60) {
                         lastFull = Date()
-                        startChecks(ip.dnsServers)
+                        startChecks(ip, wifi: interface, all: changed || forced)
                     } else if forced {
                         lock.lock(); forceChecks = true; lock.unlock()   // again once the running check is done
                     }
@@ -312,17 +346,24 @@ final class Monitor: @unchecked Sendable {
 
     /// DNS and web can take many seconds to time out, so they get their own thread. If the network
     /// changes meanwhile, a newer check starts and the outcome of this one is dropped.
-    private func startChecks(_ servers: [String]) {
+    private func startChecks(_ ip: IPInfo, wifi: String, all: Bool) {
         let started = Date()
         let id = update { r -> Int in r.setChecking(true); checkID += 1; return checkID }
         Thread.detachNewThread { [self] in
             autoreleasepool {
-                let dns = probes.dns(servers), http = probes.http()
-                update { r in
-                    guard id == checkID else { return }
+                let dns = probes.dns(ip.dnsServers), http = probes.http()
+                let current = update { r -> Bool in
+                    guard id == checkID else { return false }
                     r.record(dns: dns, http: http, startedAt: started, at: Date())
-                    r.setChecking(false)
+                    return true
                 }
+                // These hardly ever change on one network, so they are not repeated every minute.
+                if current && all {
+                    checkNames()
+                    let ipv6 = probes.ipv6(wifi), mtu = probes.mtu(ip.defaultInterface ?? wifi)
+                    update { if id == checkID { $0.record(ipv6: ipv6, mtu: mtu) } }
+                }
+                update { if id == checkID { $0.setChecking(false) } }
             }
             wake.signal()
         }
@@ -330,6 +371,17 @@ final class Monitor: @unchecked Sendable {
 
     /// Rerun the IP, DNS and web checks now.
     func refresh() { lock.lock(); forceChecks = true; lock.unlock(); wake.signal() }
+
+    /// Follow the route to a destination. A trace that is still running is abandoned.
+    func trace(_ destination: Destination) {
+        let id = update { _ -> Int in traceID += 1; return traceID }
+        Thread.detachNewThread { [self] in
+            autoreleasepool {
+                func outdated() -> Bool { lock.lock(); defer { lock.unlock() }; return id != traceID }
+                traceRoute(destination, cancelled: outdated) { [self] t in update { if id == traceID { $0.record(trace: t, at: Date()) } } }
+            }
+        }
+    }
 
     func scan() {
         let start = update { r -> Bool in
@@ -339,7 +391,31 @@ final class Monitor: @unchecked Sendable {
         }
         guard start else { return }
         Thread.detachNewThread { [self] in
-            autoreleasepool { let result = probes.scan(); update { $0.record(scan: result, at: Date()) } }
+            autoreleasepool {
+                if state.0.names != .allowed { checkNames() }          // it may have changed in System Settings
+                let result = probes.scan(state.0.names == .allowed)
+                update { $0.record(scan: result, at: Date()) }
+                if state.0.names == .allowed && !result.hasNames { checkNames() }
+            }
+        }
+    }
+
+    private func checkNames(answered: Bool = false) {
+        autoreleasepool { let names = probes.names(); update { $0.record(names: names, answered: answered, at: Date()) } }
+    }
+
+    /// Have macOS ask for permission to see network names, and scan again once it is given.
+    func askForNames() {
+        let access = update { r -> NameAccess? in
+            guard !r.state.asking, let n = r.state.names, n == .notAsked || n == .refused else { return nil }
+            r.setAsking()
+            return n
+        }
+        guard let before = access else { return }
+        Thread.detachNewThread { [self] in
+            probes.ask(before)
+            checkNames(answered: true)
+            if state.0.names == .allowed { scan() }
         }
     }
 }

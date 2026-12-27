@@ -2,13 +2,16 @@
 
 import Foundation
 
-enum Tab: Int, CaseIterable { case overview, channels, log
-    var title: String { ["Overview", "Channels", "Log"][rawValue] }
+enum Tab: Int, CaseIterable { case overview, channels, log, map
+    var title: String { ["Overview", "Channels", "Log", "Map"][rawValue] }
 }
 
 struct ViewState {
     var tab = Tab.overview
     var scroll = [Int](repeating: 0, count: Tab.allCases.count)
+    var zoom: Bool?              // nil: zoom in when the route is short
+    var following = false        // the hop list keeps up with a running trace
+    var input: String?           // the host being typed on the Map tab
 }
 
 private let green: UInt8 = 32, yellow: UInt8 = 33, red: UInt8 = 31, cyan: UInt8 = 36, magenta: UInt8 = 35
@@ -61,18 +64,16 @@ private func chart(_ c: inout Canvas, _ r: Rect, lo: Double, hi: Double, unit: S
     c.put(r.x, r.y, String(format: "%4.0f", hi), .faint)
     if rows > 1 { c.put(r.x, r.y + rows - 1, String(format: "%4.0f", lo), .faint) }
     if rows > 2 { c.put(r.x, r.y + rows / 2, unit.count >= 4 ? unit : String(repeating: " ", count: 4 - unit.count) + unit, .faint) }
-    let dotsW = cols * 2, dotsH = rows * 4
-    let bits: [[UInt32]] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]]
-    var masks = [UInt32](repeating: 0, count: cols * rows), colors = [UInt8](repeating: 0, count: cols * rows)
+    var dots = Dots(cols, rows)
     var lost: [(x: Int, y: Int, color: UInt8)] = []
-    func row(_ v: Double) -> Int { Swift.max(0, Swift.min(dotsH - 1, Int(((hi - v) / (hi - lo) * Double(dotsH - 1)).rounded()))) }
+    func row(_ v: Double) -> Int { Swift.max(0, Swift.min(dots.height - 1, Int(((hi - v) / (hi - lo) * Double(dots.height - 1)).rounded()))) }
 
     for s in series {
         var previous: (x: Int, v: Double)?
         for p in s.points {
-            let x = dotsW - 1 - p.age
+            let x = dots.width - 1 - p.age
             guard let v = p.value else {
-                if (0..<dotsW).contains(x) { lost.append((x / 2, s.lost.top ? 0 : rows - 1, s.lost.color)) }
+                if (0..<dots.width).contains(x) { lost.append((x / 2, s.lost.top ? 0 : rows - 1, s.lost.color)) }
                 previous = nil
                 continue
             }
@@ -82,23 +83,13 @@ private func chart(_ c: inout Canvas, _ r: Rect, lo: Double, hi: Double, unit: S
             for px in Swift.min(from.x + 1, x)...x {
                 let t = x == from.x ? 1 : Double(px - from.x) / Double(x - from.x)
                 let value = from.v + (v - from.v) * t, y1 = row(value)
-                if (0..<dotsW).contains(px) {
-                    for y in Swift.min(y0, y1)...Swift.max(y0, y1) {
-                        let cell = (y / 4) * cols + px / 2
-                        masks[cell] |= bits[px % 2][y % 4]
-                        colors[cell] = s.color(value)
-                    }
-                }
+                for y in Swift.min(y0, y1)...Swift.max(y0, y1) { dots.set(px, y, .color(s.color(value))) }
                 y0 = y1
             }
             previous = (x, v)
         }
     }
-    for y in 0..<rows {
-        for x in 0..<cols where masks[y * cols + x] != 0 {
-            c.put(r.x + axis + x, r.y + y, String(UnicodeScalar(0x2800 + masks[y * cols + x])!), .color(colors[y * cols + x]))
-        }
-    }
+    dots.draw(on: &c, r.x + axis, r.y)
     for l in lost { c.put(r.x + axis + l.x, r.y + l.y, "×", .color(l.color, bold: true)) }
 }
 
@@ -138,7 +129,7 @@ private func linkPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState) {
     field(&c, i, 4, "Rate", l.txRate <= 0 ? "not reported" : "\(Int(l.txRate)) Mbps", rateLevel(l.txRate))
     field(&c, i, 5, "Mode", phyName(l.phy), .info)
     field(&c, i, 6, "Security", securityName(l.security), securityLevel(l.security))
-    field(&c, i, 7, "Network", l.ssid ?? "name hidden by macOS", .info)
+    field(&c, i, 7, "Network", l.ssid ?? s.ownName ?? "name hidden by macOS", .info)
 }
 
 private func connectionPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState) {
@@ -149,18 +140,32 @@ private func connectionPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState) {
         return
     }
     let wifi = snap.link?.interface
-    field(&c, i, 0, "Address", ip.ipv4.isEmpty ? "none" : ip.ipv4 + (ip.selfAssigned ? " self-assigned" : ""), ip.ipv4.isEmpty || ip.selfAssigned ? .bad : .ok)
-    field(&c, i, 1, "Router", ip.router ?? "none", ip.router == nil ? .bad : .ok)
-    field(&c, i, 2, "Route", ip.defaultInterface.map { $0 == wifi ? "\($0) (Wi-Fi)" : "\($0), not Wi-Fi" } ?? "none", ip.defaultInterface == nil ? .bad : (ip.defaultInterface == wifi ? .ok : .warn))
+    var rows: [(label: String, value: String, level: Level?)] = [
+        ("Address", ip.ipv4.isEmpty ? "none" : ip.ipv4 + (ip.selfAssigned ? " self-assigned" : ""), ip.ipv4.isEmpty || ip.selfAssigned ? .bad : .ok),
+        ("Router", ip.router ?? "none", ip.router == nil ? .bad : .ok),
+        ("Route", ip.defaultInterface.map { $0 == wifi ? "\($0) (Wi-Fi)" : "\($0), not Wi-Fi" } ?? "none", ip.defaultInterface == nil ? .bad : (ip.defaultInterface == wifi ? .ok : .warn)),
+    ]
     if let h = snap.http {
-        field(&c, i, 3, "Web", h.success ? String(format: "OK, %.0f ms", h.ms) : (h.captive ? "login page (HTTP \(h.status ?? 0))" : "no response"), h.success ? .ok : .bad)
-    } else { field(&c, i, 3, "Web", "checking…") }
+        rows.append(("Web", h.success ? String(format: "OK, %.0f ms", h.ms) : (h.captive ? "login page (HTTP \(h.status ?? 0))" : "no response"), h.success ? .ok : .bad))
+    } else { rows.append(("Web", "checking…", nil)) }
     if let d = snap.dns {
-        field(&c, i, 4, "DNS", d.resolves ? String(format: "OK, %.0f ms uncached", d.uncachedMs) : "not resolving", d.resolves ? (d.uncachedMs > slowDNS ? .warn : .ok) : .bad)
-        for (n, server) in d.servers.enumerated() {
-            field(&c, i, 5 + n, "", (server.ok ? String(format: "%.0f ms  ", server.ms) : "no answer  ") + clean(server.server), server.ok ? .ok : .warn)
-        }
-    } else { field(&c, i, 4, "DNS", "checking…") }
+        rows.append(("DNS", d.resolves ? String(format: "OK, %.0f ms uncached", d.uncachedMs) : "not resolving", d.resolves ? (d.uncachedMs > slowDNS ? .warn : .ok) : .bad))
+    } else { rows.append(("DNS", "checking…", nil)) }
+    switch snap.ipv6 {
+    case .works(let ms): rows.append(("IPv6", String(format: "works, %.0f ms", ms), .ok))
+    case .broken: rows.append(("IPv6", "offered, but broken", .warn))
+    case .notOffered: rows.append(("IPv6", "not offered here", .info))
+    case nil: break
+    }
+    if let m = snap.mtu { rows.append(("MTU", m.silent ? "\(m.path), larger ones lost" : "\(m.path) bytes", m.silent ? .warn : .ok)) }
+    for server in snap.dns?.servers ?? [] {
+        rows.append(("", (server.ok ? String(format: "%.0f ms  ", server.ms) : "no answer  ") + clean(server.server), server.ok ? .ok : .warn))
+    }
+    // Too little room: leave out the last rows that are fine, never one with a problem.
+    while rows.count > i.h {
+        rows.remove(at: rows.lastIndex { $0.level == .ok || $0.level == .info } ?? rows.count - 1)
+    }
+    for (n, row) in rows.enumerated() { field(&c, i, n, row.label, row.value, row.level) }
 }
 
 private func signalPanel(_ c: inout Canvas, _ r: Rect, _ s: LiveState, _ now: Date) {
@@ -233,6 +238,49 @@ private func diagnosisLines(_ s: LiveState, _ findings: [Finding], _ width: Int)
     return lines
 }
 
+// MARK: - Channels
+
+private func namesHint(_ s: LiveState) -> String? {
+    if s.asking && s.names == .notAsked { return "macOS is asking in a separate window. Choose Allow to see the names." }
+    switch s.names {
+    case .notAsked: return "macOS hides the network names. Press p to ask for permission. It is called location permission, but your position is never read."
+    case .refused: return "macOS hides the network names. Press p to open System Settings, turn on Location Services for wifi-doctor, then press s."
+    case .allowed, .unavailable, nil: return nil
+    }
+}
+
+// MARK: - Map
+
+private let lap = 6.0, rest = 1.5        // seconds for the packet's journey and the pause after it
+
+private func mapTab(_ c: inout Canvas, _ body: Rect, _ s: LiveState, _ view: inout ViewState, _ now: Date) {
+    let trace = s.trace, stops = trace?.stops ?? homePlaceOnce.map { [$0] } ?? []
+    let listH = Swift.max(8, body.h * 2 / 5), top = Rect(x: 0, y: body.y, w: body.w, h: body.h - listH)
+    let list = Rect(x: 0, y: body.y + top.h, w: body.w, h: listH)
+    let zoom = view.zoom ?? zoomsIn(stops)
+    panel(&c, top, trace.map { "Route to \($0.destination.label)" } ?? "Map", note: zoom && MapView.fits(stops) ? "zoomed in" : "world")
+    let t = now.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: lap + rest)
+    drawMap(&c, x: top.x + 1, y: top.y + 1, w: top.w - 2, h: top.h - 2, stops: stops, zoom: zoom, progress: Swift.min(1, t / lap))
+    if let typed = view.input { c.put(2, top.y + top.h - 1, " Trace to: \(typed)▏ ", .strong, width: top.w - 4) }
+
+    panel(&c, list, "Hops", note: trace.map { $0.status == .running ? "tracing…" : "" } ?? "")
+    guard let trace = trace else { c.put(list.inner.x, list.inner.y, "Press n to trace a route.", .faint); return }
+    var lines: [Line] = []
+    if trace.status != .running { lines += wrap(trace.summary, list.inner.w).map { [($0, .plain)] } }
+    for h in trace.hops {
+        guard let address = h.address else { lines.append([(String(format: "%2d", h.n), .strong), ("       *   no answer", .faint)]); continue }
+        let place = h.place?.text ?? (isPrivateAddress(address) ? "private network" : "")
+        lines.append([(String(format: "%2d", h.n), .strong), (h.ms.map { String(format: "%6.0f ms  ", $0) } ?? "      ms  ", .plain),
+                      ((place.count > 20 ? String(place.prefix(19)) + "…" : place).padding(toLength: 21, withPad: " ", startingAt: 0), .color(magenta)), (h.name ?? address, .faint)])
+    }
+    // While hops come in, keep the newest in view.
+    if trace.status == .running { view.scroll[Tab.map.rawValue] = lines.count; view.following = true }
+    else if view.following { view.scroll[Tab.map.rawValue] = 0; view.following = false }     // done: show the conclusion
+    scrolling(&c, list.inner, lines, &view.scroll[Tab.map.rawValue])
+}
+private let homePlaceOnce = homePlace()
+private func zoomsIn(_ stops: [Place]) -> Bool { stops.count > 1 && zip(stops, stops.dropFirst()).reduce(0) { $0 + kilometres($1.0, $1.1) } < 4000 }
+
 // MARK: - Screen
 
 let minWidth = 72, minHeight = 24
@@ -288,6 +336,8 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
         let scan = s.snapshot.scan
         panel(&c, body, "Nearby networks per channel", note: s.scanning ? "scanning…" : (scan.map { "scanned " + f.string(from: $0.date) } ?? ""))
         var lines: [Line] = []
+        // Names in the scan are proof enough, whatever macOS says about the permission.
+        if scan?.hasNames != true, let hint = namesHint(s) { lines += wrap(hint, w - 4).map { [($0, .color(yellow))] } + [[("", .plain)]] }
         if let e = scan?.error { lines.append([("Scan failed: \(e)", .color(red))]) }
         else if let scan = scan, !scan.channels.isEmpty {
             let mine = s.snapshot.link?.info
@@ -303,12 +353,16 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
                     (String(repeating: "■", count: bar - Swift.min(ch.strong, bar)), .faint),
                     (isMine ? "  ← you" : "", .color(magenta, bold: true)),
                 ])
+                if scan.hasNames { lines += wrap(ch.nameList, w - 19).map { [("               " + $0, .faint)] } }
             }
             lines.append([("", .plain)])
             lines += wrap("Strong means above -70 dBm. One access point often counts several times, once for each network name it broadcasts; those don't compete with each other. Strong networks from other access points on your channel do.", w - 4).map { [($0, .faint)] }
         } else if scan != nil { lines.append([("No networks found.", .faint)]) }
         else { lines.append([(s.scanning ? "Scanning, this takes a few seconds…" : "Press s to scan.", .faint)]) }
         scrolling(&c, body.inner, lines, &view.scroll[1])
+
+    case .map:
+        mapTab(&c, body, s, &view, now)
 
     case .log:
         panel(&c, body, "Log", note: "newest first")
@@ -318,7 +372,10 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
 
     // Footer
     x = 1
-    for (key, label) in [("q", "quit"), ("tab", "switch view"), ("r", "recheck"), ("s", "scan channels"), ("↑↓", "scroll")] {
+    let keys = view.input != nil ? [("enter", "trace"), ("esc", "cancel")]
+        : view.tab == .map ? [("q", "quit"), ("tab", "switch view"), ("n", "next place"), ("t", "type a host"), ("r", "again"), ("z", "zoom")]
+        : [("q", "quit"), ("tab", "switch view"), ("r", "recheck"), ("s", "scan channels"), ("↑↓", "scroll")]
+    for (key, label) in keys {
         x = c.put(x, h - 1, key, .strong)
         x = c.put(x + 1, h - 1, label, .faint) + 3
     }
@@ -335,18 +392,65 @@ func runDashboard(color: Bool) -> Never {
     Terminal.enter()
     monitor.start()
 
+    var chosen = 0
+    func trace(_ d: Destination) { view.zoom = nil; view.scroll[Tab.map.rawValue] = 0; monitor.trace(d) }
     func select(_ t: Tab) {
         view.tab = t
+        view.input = nil
+        if t == .map && monitor.state.0.trace == nil { trace(destinations[chosen]) }
         if t == .channels && monitor.state.0.snapshot.scan == nil { monitor.scan() }
     }
     func step(_ by: Int) { let n = Tab.allCases.count; select(Tab(rawValue: (view.tab.rawValue + by + n) % n)!) }
+    /// Keys while a host name is being typed. Returns false for keys that keep their usual meaning.
+    func type(_ key: Key) -> Bool {
+        guard let text = view.input else { return false }
+        switch key {
+        case .char(let ch): if text.count < 60 { view.input = text + String(ch) }
+        case .backspace: view.input = String(text.dropLast())
+        case .escape: view.input = nil
+        case .enter:
+            view.input = nil
+            if let host = validHost(text) { trace(Destination(host: host, label: host)) }
+        default: return false
+        }
+        return true
+    }
+    func handle(_ key: Key) {
+        if type(key) { return }
+        switch key {
+        case .char("q"), .interrupt: exit(0)
+        case .suspend: Terminal.suspend(); resume()
+        case .char("1"): select(.overview)
+        case .char("2"): select(.channels)
+        case .char("3"): select(.log)
+        case .char("4"), .char("m"): select(.map)
+        case .tab, .right: step(1)
+        case .backTab, .left: step(-1)
+        case .char("n") where view.tab == .map: chosen = (chosen + 1) % destinations.count; trace(destinations[chosen])
+        case .char("t") where view.tab == .map: view.input = ""
+        case .char("z") where view.tab == .map:
+            let stops = monitor.state.0.trace?.stops ?? []
+            view.zoom = !(view.zoom ?? zoomsIn(stops))
+        case .char("r") where view.tab == .map: trace(monitor.state.0.trace?.destination ?? destinations[chosen])
+        case .char("r"): monitor.refresh()
+        case .char("s"): monitor.scan()
+        case .char("p") where view.tab == .channels: monitor.askForNames()
+        case .up, .char("k"): view.scroll[view.tab.rawValue] -= 1
+        case .down, .char("j"): view.scroll[view.tab.rawValue] += 1
+        case .pageUp: view.scroll[view.tab.rawValue] -= 10
+        case .pageDown: view.scroll[view.tab.rawValue] += 10
+        default: break
+        }
+    }
     func resume() { shown = []; dirty = true }
 
     while true {
         autoreleasepool {
-            for input in Terminal.wait(milliseconds: 200) {
+            for input in Terminal.wait(milliseconds: view.tab == .map ? 100 : 200) {
                 switch input {
-                case .timeout: buffer = []     // a lone Esc key or an unfinished sequence
+                case .timeout:
+                    if buffer == [27] { handle(.escape); dirty = true }
+                    buffer = []                                          // or an unfinished sequence
                 case .closed: exit(0)
                 case .signals(let list):
                     for sig in list {
@@ -360,29 +464,12 @@ func runDashboard(color: Bool) -> Never {
                 case .keys(let bytes):
                     buffer += bytes
                     dirty = true
-                    for key in parseKeys(&buffer) {
-                        switch key {
-                        case .char("q"), .interrupt: exit(0)
-                        case .suspend: Terminal.suspend(); resume()
-                        case .char("1"): select(.overview)
-                        case .char("2"): select(.channels)
-                        case .char("3"): select(.log)
-                        case .tab, .right: step(1)
-                        case .backTab, .left: step(-1)
-                        case .char("r"): monitor.refresh()
-                        case .char("s"): monitor.scan()
-                        case .up, .char("k"): view.scroll[view.tab.rawValue] -= 1
-                        case .down, .char("j"): view.scroll[view.tab.rawValue] += 1
-                        case .pageUp: view.scroll[view.tab.rawValue] -= 10
-                        case .pageDown: view.scroll[view.tab.rawValue] += 10
-                        default: break
-                        }
-                    }
+                    for key in parseKeys(&buffer) { handle(key) }
                 }
             }
 
             let now = Date(), (state, version) = monitor.state
-            guard dirty || version != drawn.version || second(now) != drawn.second else { return }
+            guard dirty || view.tab == .map || version != drawn.version || second(now) != drawn.second else { return }
             dirty = false
             drawn = (version, second(now))
             // Keep the log still while someone is reading further down.

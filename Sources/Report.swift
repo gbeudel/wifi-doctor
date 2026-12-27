@@ -30,10 +30,11 @@ struct Reporter {
         header("1. Wi-Fi link")
         let state = readLink()
         s.link = state
+        let names = askHelper(.names)
         if let l = state.info {
             let signal = rssiLevel(l.rssi)
             line(.info, "Interface", l.interface)
-            line(.info, "Network", l.ssid ?? "(name hidden by macOS location privacy)")
+            line(.info, "Network", l.ssid ?? names.own ?? "(name hidden by macOS location privacy)")
             line(signal.level, "Signal (RSSI)", "\(l.rssi) dBm, \(signal.word)")
             line(.info, "Noise", l.noise == 0 ? "not reported" : "\(l.noise) dBm")
             if let snr = l.snr { line(snrLevel(snr), "SNR", "\(snr) dB") }
@@ -89,9 +90,24 @@ struct Reporter {
             line(h.success ? .ok : .bad, "captive.apple.com", h.status.map { h.success ? String(format: "HTTP %d · %.0f ms", $0, h.ms) : "HTTP \($0), unexpected content" } ?? "no response")
         }
 
+        if let ip = s.ip, state.info != nil, ip.router != nil, let interface = state.interface {
+            header("6. IPv6 & packet size")
+            let six = checkIPv6(interface)
+            s.ipv6 = six
+            switch six {
+            case .works(let ms): line(.ok, "IPv6", String(format: "works, connected in %.0f ms", ms))
+            case .broken: line(.warn, "IPv6", "offered, but broken")
+            case .notOffered: line(.info, "IPv6", "not offered on this network")
+            }
+            s.mtu = checkMTU(ip.defaultInterface ?? interface)
+            if let m = s.mtu {
+                line(m.silent ? .warn : .ok, "Largest packet", "\(m.path) bytes on \(m.interface)" + (m.silent ? "; larger ones vanish without an error" : (m.path < m.link ? "; larger ones are reported properly" : "")))
+            } else { line(.info, "Largest packet", "could not be measured") }
+        }
+
         if scan {
-            header("6. Nearby networks")
-            let r = scanChannels()
+            header("7. Nearby networks")
+            let r = scanChannels(withNames: names.access == .allowed)
             s.scan = r
             s.scan?.link = state.info
             if let e = r.error { line(.warn, "Scan", "failed: \(e)") }
@@ -99,7 +115,9 @@ struct Reporter {
             for c in r.channels {
                 let mine = state.info.map { $0.band == c.band && $0.channel == c.channel } ?? false
                 line(.info, "  \(c.band.name) ch \(c.channel)", "\(c.rssis.count) networks (\(c.strong) strong, best \(c.best) dBm)" + (mine ? paint(" ← you", "35;1") : ""))
+                if r.hasNames { for t in wrap(c.nameList, 70) { print("       " + t) } }
             }
+            if r.error == nil && !r.hasNames && [.notAsked, .refused].contains(names.access) { line(.info, "Names", "hidden by macOS. To allow them: wifi-doctor, 2 (Channels), p") }
         }
 
         let findings = diagnose(s)
@@ -130,10 +148,38 @@ struct Reporter {
         }
         if let d = s.dns { o["dns"] = ["system_uncached_ms": d.uncachedMs, "resolves": d.resolves, "servers": d.servers.map { ["server": $0.server, "ok": $0.ok, "ms": $0.ms] }] }
         if let h = s.http { o["http"] = ["status": h.status as Any? ?? NSNull(), "ms": h.ms, "captive_portal": h.captive] }
-        if let e = s.scan?.error { o["scan_error"] = e } else if let c = s.scan { o["scan"] = c.channels.map { ["band": $0.band.name, "channel": $0.channel, "count": $0.rssis.count, "strong": $0.strong, "best_rssi": $0.best] } }
+        switch s.ipv6 {
+        case .works(let ms): o["ipv6"] = ["offered": true, "works": true, "connect_ms": ms]
+        case .broken: o["ipv6"] = ["offered": true, "works": false]
+        case .notOffered: o["ipv6"] = ["offered": false]
+        case nil: break
+        }
+        if let m = s.mtu { o["mtu"] = ["interface": m.interface, "link": m.link, "path": m.path, "larger_vanish": m.silent] }
+        if let e = s.scan?.error { o["scan_error"] = e } else if let c = s.scan { o["scan"] = c.channels.map { ["band": $0.band.name, "channel": $0.channel, "count": $0.rssis.count, "strong": $0.strong, "best_rssi": $0.best,
+            "networks": $0.networks.map { n -> [String: Any] in n.name.map { ["name": $0, "rssi": n.rssi] } ?? ["rssi": n.rssi] }] } }
         guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }
+
+    /// Prints the route as it is found, then the map. Returns 2 if the destination didn't answer.
+    func trace(_ d: Destination) -> Int32 {
+        print("Tracing the route to \(d.label == d.host ? d.host : "\(d.label), \(d.host)")…")
+        let t = traceRoute(d) { _ in }
+        for h in t.hops {
+            let place = h.place?.text ?? (h.address.map(isPrivateAddress) == true ? "private network" : "")
+            print(String(format: "%3d  ", h.n) + (h.ms.map { String(format: "%6.1f ms", $0) } ?? "        *") + "  " + place.padding(toLength: 22, withPad: " ", startingAt: 0) + (h.name ?? h.address ?? ""))
+        }
+        if t.stops.count > 1 {
+            let w = Swift.max(60, Swift.min(160, onTerminalWidth())), h = w * 136 / 360 / 2 + 1
+            var c = Canvas(w, h)
+            drawMap(&c, x: 0, y: 0, w: w, h: h, stops: t.stops, zoom: false, progress: 1)
+            print("")
+            for y in 0..<h { print(color ? c.ansi(y, color: true) : c.text(y)) }
+        }
+        print("\n" + wrap(t.summary, 78).joined(separator: "\n"))
+        return t.status == .reached ? 0 : 2
+    }
+    private func onTerminalWidth() -> Int { isatty(STDOUT_FILENO) != 0 ? Terminal.size().w : 100 }
 
     /// One line per second until interrupted; easy to redirect to a file.
     func watch() -> Never {

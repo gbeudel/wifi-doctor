@@ -3,14 +3,14 @@
 import CoreWLAN
 import Foundation
 
-func run(_ path: String, _ arguments: [String], timeout: TimeInterval) -> (out: String, code: Int32) {
+func run(_ path: String, _ arguments: [String], timeout: TimeInterval, errors: Bool = false) -> (out: String, code: Int32) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = arguments
     let pipe = Pipe()
     p.standardInput = FileHandle.nullDevice   // never let a child read the terminal
     p.standardOutput = pipe
-    p.standardError = FileHandle.nullDevice
+    p.standardError = errors ? pipe : FileHandle.nullDevice
     do { try p.run() } catch { return ("", -1) }
     let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
@@ -39,17 +39,17 @@ func readLink() -> LinkState {
     return .up(l)
 }
 
-func scanChannels() -> ScanInfo {
-    guard let i = CWWiFiClient.shared().interface() else { return ScanInfo(error: "no Wi-Fi interface") }
-    do {
-        struct Key: Hashable { let band: Int, channel: Int }   // channel numbers repeat between 2.4 and 6 GHz
-        var by: [Key: [Int]] = [:]
-        for n in try i.scanForNetworks(withSSID: nil) {
-            if let c = n.wlanChannel { by[Key(band: c.channelBand.rawValue, channel: c.channelNumber), default: []].append(n.rssiValue) }
-        }
-        let list = by.map { ChannelUse(band: Band(rawValue: $0.key.band) ?? .unknown, channel: $0.key.channel, rssis: $0.value) }
-        return ScanInfo(channels: list.sorted { ($0.band.rawValue, $0.channel) < ($1.band.rawValue, $1.channel) })
-    } catch {
+func byChannel(_ networks: [Heard]) -> [ChannelUse] {
+    struct Key: Hashable { let band: Int, channel: Int }       // channel numbers repeat between 2.4 and 6 GHz
+    return Dictionary(grouping: networks) { Key(band: $0.band, channel: $0.channel) }
+        .map { ChannelUse(band: Band(rawValue: $0.key.band) ?? .unknown, channel: $0.key.channel, networks: $0.value.map { .init(name: visibleName($0.name), rssi: $0.rssi) }) }
+        .sorted { ($0.band.rawValue, $0.channel) < ($1.band.rawValue, $1.channel) }
+}
+
+func scanChannels(withNames: Bool) -> ScanInfo {
+    guard CWWiFiClient.shared().interface() != nil else { return ScanInfo(error: "no Wi-Fi interface") }
+    if withNames, let networks = askHelper(.scan).networks, !networks.isEmpty { return ScanInfo(channels: byChannel(networks)) }
+    do { return ScanInfo(channels: byChannel(try hearNetworks())) } catch {
         let e = error as NSError      // code first: it is the useful part when the line gets cut off
         return ScanInfo(error: clean("\(e.domain) \(e.code): \(e.localizedDescription)".replacingOccurrences(of: "\u{2019}", with: "'")))
     }
@@ -150,7 +150,7 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
-private let webSession = URLSession(configuration: .ephemeral)   // leaves no cache files behind
+let webSession = URLSession(configuration: .ephemeral)   // leaves no cache files behind
 
 func checkHTTP(_ address: String = "http://captive.apple.com/hotspot-detect.html") -> HTTPInfo {
     final class Box: @unchecked Sendable { var info: HTTPInfo? }

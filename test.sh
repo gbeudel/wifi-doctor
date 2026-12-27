@@ -4,6 +4,6 @@ set -e
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-swiftc $(ls Sources/*.swift | grep -v main.swift) Tests/main.swift -o "$out/tests"
+swiftc $(ls Sources/*.swift | grep -v main.swift) Helper/Shared.swift Tests/main.swift -o "$out/tests"
 "$out/tests" "$@"
 Tests/update.sh
