@@ -2,8 +2,8 @@
 
 import Foundation
 
-enum Tab: Int, CaseIterable { case overview, channels, log, map
-    var title: String { ["Overview", "Channels", "Log", "Map"][rawValue] }
+enum Tab: Int, CaseIterable { case overview, channels, log, map, walk
+    var title: String { ["Overview", "Channels", "Log", "Map", "Walk"][rawValue] }
 }
 
 struct ViewState {
@@ -11,7 +11,7 @@ struct ViewState {
     var scroll = [Int](repeating: 0, count: Tab.allCases.count)
     var zoom: Bool?              // nil: zoom in when the route is short
     var following = false        // the hop list keeps up with a running trace
-    var input: String?           // the host being typed on the Map tab
+    var input: String?           // the host or the room being typed
 }
 
 private let green: UInt8 = 32, yellow: UInt8 = 33, red: UInt8 = 31, cyan: UInt8 = 36, magenta: UInt8 = 35
@@ -54,6 +54,7 @@ private struct Point { let age: Int; let value: Double? }   // age in whole seco
 private struct Series {
     let points: [Point]
     let lost: (top: Bool, color: UInt8)      // where × marks go, so two series stay apart
+    var join = 4                             // seconds between samples that still belong together
     let color: (Double) -> UInt8
 }
 
@@ -78,7 +79,7 @@ private func chart(_ c: inout Canvas, _ r: Rect, lo: Double, hi: Double, unit: S
                 continue
             }
             // Join up with the previous sample unless there is a real gap between them.
-            let from: (x: Int, v: Double) = previous.flatMap { x - $0.x <= 4 && x > $0.x ? $0 : nil } ?? (x: x, v: v)
+            let from: (x: Int, v: Double) = previous.flatMap { x - $0.x <= s.join && x > $0.x ? $0 : nil } ?? (x: x, v: v)
             var y0 = row(from.v)
             for px in Swift.min(from.x + 1, x)...x {
                 let t = x == from.x ? 1 : Double(px - from.x) / Double(x - from.x)
@@ -257,6 +258,74 @@ private func namesHint(_ s: LiveState) -> String? {
     }
 }
 
+// MARK: - Walk
+
+private func walkTab(_ c: inout Canvas, _ body: Rect, _ s: LiveState, _ view: inout ViewState, _ now: Date) {
+    guard let walk = s.walk else {
+        panel(&c, body, "Walk around")
+        var lines = wrap("Finds the places where your Mac holds on to a distant access point, and the places that no access point covers well.", body.w - 4).map { [($0, Style.plain)] as Line }
+        lines.append([("", .plain)])
+        for t in ["Press w to start, and walk through the building with the laptop open.", "In each room, press m, type its name and press enter. Stay there until the result appears, about 15 seconds.", "Press w again when you are done."] {
+            lines += wrap(t, body.w - 6).enumerated().map { [($0.offset == 0 ? "· " : "  ", .faint), ($0.element, .plain)] }
+        }
+        if let hint = namesHint(s) { lines += [[("", .plain)]] + wrap(hint, body.w - 4).map { [($0, .color(yellow))] } }
+        else if s.names == nil { lines += [[("", .plain)], [("Getting ready, one moment…", .faint)]] }
+        else if s.names == .unavailable { lines += [[("", .plain)]] + wrap("This needs the helper app network-names.app, which is missing or can't start here.", body.w - 4).map { [($0, .color(yellow))] } }
+        scrolling(&c, body.inner, lines, &view.scroll[Tab.walk.rawValue])
+        return
+    }
+    let end = walk.ended ?? now, elapsed = Swift.max(0, Int(end.timeIntervalSince(walk.started)))
+    let top = Rect(x: 0, y: body.y, w: body.w, h: Swift.max(7, body.h * 2 / 5)), low = Rect(x: 0, y: body.y + top.h, w: body.w, h: body.h - top.h)
+    panel(&c, top, "Walk around", note: (walk.active ? "" : "ended after ") + String(format: "%d:%02d", elapsed / 60, elapsed % 60))
+
+    // Our own signal by its quality, and the strongest others in a colour each.
+    let mine = s.snapshot.ap?.bssid ?? walk.list.first(where: \.mine)?.ap.bssid
+    // Between scans, keep our own access point and signal up to date.
+    let list = !walk.active ? walk.list : walk.list.map { a -> HeardAP in
+        var a = a
+        a.mine = a.ap.bssid == mine
+        if a.mine, let now = s.snapshot.link?.info?.rssi { a.rssi = now }
+        return a
+    }
+    let others = list.filter { $0.ap.bssid != mine }.prefix(3), colors: [UInt8] = [cyan, magenta, 34]
+    func age(_ d: Date) -> Int { second(end) - second(d) }
+    var series = zip(others, colors).map { a, color in
+        Series(points: (walk.heard[a.ap.bssid] ?? []).map { Point(age: age($0.date), value: Double($0.rssi)) }, lost: (false, color), join: 30) { _ in color }
+    }
+    series.append(Series(points: s.linkHistory.filter { $0.date >= walk.started && $0.date <= end }.map { Point(age: age($0.date), value: $0.link.map { Double($0.rssi) }) }, lost: (false, red)) { tint(rssiLevel(Int($0.rounded())).level) })
+    let i = top.inner
+    chart(&c, Rect(x: i.x, y: i.y, w: i.w, h: i.h - 1), lo: -90, hi: -30, unit: "dBm", series)
+    for p in walk.places {
+        let x = i.w - 5 - 1 - age(p.since) / 2
+        if x >= 0 { c.put(i.x + 5 + x, i.y + i.h - 1, "↑" + p.name + " ", .faint, width: i.w - 5 - x) }
+    }
+    if let typed = view.input { c.put(2, top.y + top.h - 1, " Name of this room: \(typed)▏ ", .strong, width: top.w - 4) }
+
+    var lines: [Line] = []
+    if !walk.active { lines += wrap(walk.conclusion, low.w - 4).map { [($0, .strong)] } + [[("", .plain)]] }
+    else if let (own, nearer) = nearerAP(list) {
+        lines += wrap("Your Mac holds on: \(nearer.ap.label) is \(nearer.rssi - own.rssi) dB stronger. Turning Wi-Fi off and on makes it switch.", low.w - 4).map { [($0, .color(yellow))] }
+    }
+    for p in walk.places.reversed() {
+        let name = p.name.padding(toLength: 25, withPad: " ", startingAt: 0)
+        guard let r = p.result else {
+            lines.append([("  " + name, .strong), (walk.active ? "measuring, stay here…" : "not measured", .faint)])
+            continue
+        }
+        let v = Walk.verdict(r)
+        lines.append([(mark(v.level) + " ", .color(tint(v.level), bold: true)), (name, .strong), (r.rssi.map { String(format: "%4d dBm  ", $0) } ?? "          ", .plain), (v.text, v.level == .ok ? .faint : .plain)])
+    }
+    if !walk.places.isEmpty { lines.append([("", .plain)]) }
+    if list.isEmpty { lines.append([(walk.active ? "Listening for access points…" : "No access points were heard.", .faint)]) }
+    for a in list {
+        let own = a.ap.bssid == mine, color = others.firstIndex(where: { $0.ap.bssid == a.ap.bssid }).map { colors[others.distance(from: others.startIndex, to: $0)] }
+        lines.append([(own || color != nil ? "━ " : "  ", own ? .color(tint(rssiLevel(a.rssi).level), bold: true) : .color(color ?? cyan, bold: true)),
+                      (String(format: "%4d dBm  ", a.rssi) + "\(a.band.name) ch \(a.channel)".padding(toLength: 15, withPad: " ", startingAt: 0) + a.ap.label, own ? .strong : .plain), (own ? "  ← you" : "", .color(magenta, bold: true))])
+    }
+    panel(&c, low, "Rooms and access points", note: walk.active ? "press m in each room" : "press w for a new walk")
+    scrolling(&c, low.inner, lines, &view.scroll[Tab.walk.rawValue])
+}
+
 // MARK: - Map
 
 private let lap = 6.0, rest = 1.5        // seconds for the packet's journey and the pause after it
@@ -303,10 +372,6 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
     let findings = diagnose(s.snapshot)
 
     // Title bar
-    var x = c.put(1, 0, "wifi-doctor", .strong) + 2
-    for t in Tab.allCases {
-        x = c.put(x, 0, " \(t.rawValue + 1) \(t.title) ", Style(bold: t == view.tab, dim: t != view.tab, reverse: t == view.tab)) + 1
-    }
     let problems = findings.filter { $0.level == .bad }.count, warnings = findings.filter { $0.level == .warn }.count
     let status: (String, Level)
     if problems > 0 { status = ("✗ \(problems) problem\(problems == 1 ? "" : "s")", .bad) }
@@ -317,8 +382,15 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
     f.locale = Locale(identifier: "en_US_POSIX")
     f.dateFormat = "HH:mm:ss"
     let clock = f.string(from: now)
-    c.put(w - 1 - clock.count, 0, clock, .faint)
-    c.put(w - 3 - clock.count - status.0.count, 0, status.0, .color(tint(status.1), bold: true))
+    // In a narrow window the name goes first, then the clock.
+    let tabsW = Tab.allCases.reduce(1) { $0 + $1.title.count + 5 }, rest = status.0.count + 2
+    let named = tabsW + 13 + rest + clock.count + 1 <= w, timed = tabsW + rest + clock.count + 1 <= w
+    var x = named ? c.put(1, 0, "wifi-doctor", .strong) + 2 : 1
+    for t in Tab.allCases {
+        x = c.put(x, 0, " \(t.rawValue + 1) \(t.title) ", Style(bold: t == view.tab, dim: t != view.tab, reverse: t == view.tab)) + 1
+    }
+    if timed { c.put(w - 1 - clock.count, 0, clock, .faint) }
+    c.put(w - 1 - (timed ? clock.count + 2 : 0) - status.0.count, 0, status.0, .color(tint(status.1), bold: true))
 
     // Body
     let body = Rect(x: 0, y: 1, w: w, h: h - 2)
@@ -382,6 +454,9 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
     case .map:
         mapTab(&c, body, s, &view, now)
 
+    case .walk:
+        walkTab(&c, body, s, &view, now)
+
     case .log:
         panel(&c, body, "Log", note: "newest first")
         let lines: [Line] = s.events.reversed().map { [(f.string(from: $0.date) + "  ", .faint), (mark($0.level) + " ", .color(tint($0.level), bold: true)), ($0.text, .plain)] }
@@ -390,9 +465,14 @@ func render(_ s: LiveState, _ view: inout ViewState, _ w: Int, _ h: Int, _ now: 
 
     // Footer
     x = 1
-    let keys = view.input != nil ? [("enter", "trace"), ("esc", "cancel")]
-        : view.tab == .map ? [("q", "quit"), ("tab", "switch view"), ("n", "next place"), ("t", "type a host"), ("r", "again"), ("z", "zoom")]
-        : [("q", "quit"), ("tab", "switch view"), ("r", "recheck"), ("s", "scan channels"), ("↑↓", "scroll")]
+    let keys: [(String, String)]
+    switch view.tab {
+    case _ where view.input != nil: keys = [("enter", view.tab == .walk ? "measure" : "trace"), ("esc", "cancel")]
+    case .map: keys = [("q", "quit"), ("tab", "switch view"), ("n", "next place"), ("t", "type a host"), ("r", "again"), ("z", "zoom")]
+    case .channels: keys = [("q", "quit"), ("tab", "switch view"), ("r", "recheck"), ("s", "scan channels"), ("↑↓", "scroll")]
+    case .walk: keys = [("q", "quit"), ("tab", "switch view")] + (s.walk?.active == true ? [("m", "measure a room"), ("w", "stop")] : [("w", "start")])
+    default: keys = [("q", "quit"), ("tab", "switch view"), ("r", "recheck"), ("s", "scan channels"), ("↑↓", "scroll")]
+    }
     for (key, label) in keys {
         x = c.put(x, h - 1, key, .strong)
         x = c.put(x + 1, h - 1, label, .faint) + 3
@@ -428,7 +508,8 @@ func runDashboard(color: Bool) -> Never {
         case .escape: view.input = nil
         case .enter:
             view.input = nil
-            if let host = validHost(text) { trace(Destination(host: host, label: host)) }
+            if view.tab == .walk { monitor.mark(text); view.scroll[Tab.walk.rawValue] = 0 }
+            else if let host = validHost(text) { trace(Destination(host: host, label: host)) }
         default: return false
         }
         return true
@@ -441,7 +522,10 @@ func runDashboard(color: Bool) -> Never {
         case .char("1"): select(.overview)
         case .char("2"): select(.channels)
         case .char("3"): select(.log)
+        case .char("m") where view.tab == .walk: if monitor.state.0.walk?.active == true { view.input = "" }
+        case .char("w") where view.tab == .walk: view.scroll[Tab.walk.rawValue] = 0; monitor.toggleWalk()
         case .char("4"), .char("m"): select(.map)
+        case .char("5"), .char("w"): select(.walk)
         case .tab, .right: step(1)
         case .backTab, .left: step(-1)
         case .char("n") where view.tab == .map: chosen = (chosen + 1) % destinations.count; trace(destinations[chosen])
@@ -452,7 +536,7 @@ func runDashboard(color: Bool) -> Never {
         case .char("r") where view.tab == .map: trace(monitor.state.0.trace?.destination ?? destinations[chosen])
         case .char("r"): monitor.refresh()
         case .char("s"): monitor.scan()
-        case .char("p") where view.tab == .channels: monitor.askForNames()
+        case .char("p") where view.tab == .channels || view.tab == .walk: monitor.askForNames()
         case .up, .char("k"): view.scroll[view.tab.rawValue] -= 1
         case .down, .char("j"): view.scroll[view.tab.rawValue] += 1
         case .pageUp: view.scroll[view.tab.rawValue] -= 10

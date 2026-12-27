@@ -19,6 +19,7 @@ struct LiveState {
     var trace: Trace?
     var names: NameAccess?       // whether macOS lets us see network names
     var ownName: String?         // the network we are connected to
+    var walk: Walk?
     var asking = false           // macOS's question is on the screen
 }
 
@@ -39,7 +40,7 @@ struct Recorder {
     private var lostSince: [Target: Date] = [:]
     private var announcedDown: Set<Target> = []
     private var dropouts: [Target: [Date]] = [:]
-    private var scanEnded = Date.distantPast
+    private var scanStarted = Date.distantPast, scanEnded = Date.distantPast
 
     mutating func log(_ level: Level, _ text: String, at date: Date, minor: Bool = false) {
         if state.events.count >= Self.keepEvents { state.events.remove(at: state.events.firstIndex(where: \.minor) ?? 0) }
@@ -255,14 +256,27 @@ struct Recorder {
     }
     mutating func setAsking() { state.asking = true }
 
-    mutating func startScan(at date: Date) { state.scanning = true; log(.info, "Channel scan started (pings during a scan are not counted)", at: date) }
-    mutating func record(scan: ScanInfo, at date: Date) {
+    mutating func startWalk(at date: Date) { state.walk = Walk(started: date); log(.info, "Walk started", at: date) }
+    mutating func endWalk(at date: Date) {
+        guard state.walk?.active == true else { return }
+        state.walk!.ended = date
+        log(.info, "Walk: " + state.walk!.conclusion, at: date)
+    }
+    mutating func mark(_ place: String, at date: Date) {
+        let name = clean(place).trimmingCharacters(in: .whitespaces)
+        if state.walk?.active == true && !name.isEmpty { state.walk!.places.append(.init(name: String(name.prefix(24)), since: date)) }
+    }
+
+    /// The scans of a walk stay out of the log.
+    mutating func startScan(quiet: Bool = false, at date: Date) { state.scanning = true; scanStarted = date; if !quiet { log(.info, "Channel scan started (pings during a scan are not counted)", at: date) } }
+    mutating func record(scan: ScanInfo, quiet: Bool = false, at date: Date) {
         state.scanning = false
         scanEnded = date
         var scan = scan
         scan.link = state.snapshot.link?.info
         state.snapshot.scan = scan
-        log(scan.error == nil ? .info : .warn, scan.error.map { "Scan failed: \($0)" } ?? "Channel scan found \(scan.total) networks on \(scan.channels.count) channels", at: date)
+        if quiet && state.walk?.active == true { state.walk!.record(state.snapshot.scan!, startedAt: scanStarted, link: state.linkHistory) }
+        if !quiet { log(scan.error == nil ? .info : .warn, scan.error.map { "Scan failed: \($0)" } ?? "Channel scan found \(scan.total) networks on \(scan.channels.count) channels", at: date) }
     }
 }
 
@@ -279,6 +293,7 @@ struct Probes {
     var names: () -> Names = { askHelper(.names) }
     var ask: (NameAccess) -> Void = askForNames
     var neighbours: (String) -> [Neighbour] = readNeighbours
+    var walkPause = 10.5         // seconds between scans; macOS repeats old results within ten
 }
 
 final class Monitor: @unchecked Sendable {
@@ -407,6 +422,37 @@ final class Monitor: @unchecked Sendable {
             }
         }
     }
+
+    /// Start a walk, or end the one that is going on.
+    func toggleWalk() {
+        let start = update { r -> Date? in
+            if r.state.walk?.active == true { r.endWalk(at: Date()); return nil }
+            guard r.state.names == .allowed else { return nil }
+            r.startWalk(at: Date())
+            return r.state.walk?.started
+        }
+        guard let started = start else { return }
+        func going() -> Bool { let w = state.0.walk; return w?.active == true && w?.started == started }
+        Thread.detachNewThread { [self] in
+            while going() {
+                autoreleasepool {
+                    let free = update { r -> Bool in
+                        if r.state.scanning { return false }
+                        r.startScan(quiet: true, at: Date())
+                        return true
+                    }
+                    if free { let result = probes.scan(true); update { $0.record(scan: result, quiet: true, at: Date()) } }
+                }
+                let end = Date().addingTimeInterval(probes.walkPause)
+                while going(), Date() < end {
+                    Thread.sleep(forTimeInterval: Swift.min(2, probes.walkPause))
+                    checkNames()                // notices a switch to another access point
+                }
+            }
+        }
+    }
+
+    func mark(_ place: String) { update { $0.mark(place, at: Date()) } }
 
     private func checkNames(answered: Bool = false) {
         autoreleasepool {
