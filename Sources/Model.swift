@@ -133,6 +133,8 @@ struct Snapshot {
     var internetEverAnswered = false
     var dns: DNSInfo?
     var http: HTTPInfo?
+    var ipv6: IPv6State?
+    var mtu: MTUInfo?
     var scan: ScanInfo?
     var steady: Steady?           // nil: judge the link by its latest values
     var awaitingAddress = false   // just connected; DHCP gets a moment before we call it broken
@@ -320,6 +322,14 @@ func diagnose(_ s: Snapshot) -> [Finding] {
         if let h = s.http, h.status == nil {
             add(.bad, "DNS works but the web check got no response" + (other.map { " via \($0). Check the VPN or that connection first." } ?? ": a firewall or proxy may be blocking it."))
         }
+    }
+
+    // 6. What small, IPv4-only checks miss
+    if s.ipv6 == .broken {
+        add(.warn, "This network offers IPv6, but it doesn't work. Apps try it first, so sites can open slowly or time out. Restart the router, or fix or turn off IPv6 there.")
+    }
+    if let m = s.mtu, m.silent, m.path < Swift.min(m.link, 1500) {
+        add(.warn, "Packets over \(m.path) bytes vanish without an error\(m.interface == link.interface ? "" : " on \(m.interface)"), so some sites, uploads or VPNs can hang while everything else works. Check the MTU setting of the \(m.interface.hasPrefix("utun") ? "VPN" : "router").")
     }
     return sorted()
 }

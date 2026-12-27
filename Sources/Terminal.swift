@@ -57,7 +57,7 @@ struct Canvas {
 
 // MARK: - Keys
 
-enum Key: Equatable { case char(Character), up, down, left, right, pageUp, pageDown, tab, backTab, interrupt, suspend }
+enum Key: Equatable { case char(Character), up, down, left, right, pageUp, pageDown, tab, backTab, interrupt, suspend, enter, backspace, escape }
 
 /// Consumes complete keys from `buffer`; an unfinished escape sequence stays there for the next read.
 func parseKeys(_ buffer: inout [UInt8]) -> [Key] {
@@ -67,6 +67,8 @@ func parseKeys(_ buffer: inout [UInt8]) -> [Key] {
         case 3: keys.append(.interrupt); i += 1
         case 26: keys.append(.suspend); i += 1
         case 9: keys.append(.tab); i += 1
+        case 10, 13: keys.append(.enter); i += 1
+        case 8, 127: keys.append(.backspace); i += 1
         case 27:
             guard i + 1 < buffer.count else { break scan }
             guard buffer[i + 1] == UInt8(ascii: "[") || buffer[i + 1] == UInt8(ascii: "O") else { i += 1; continue }

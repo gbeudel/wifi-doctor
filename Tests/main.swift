@@ -98,6 +98,87 @@ diagnosis("drops out every minute", with { $0.gatewayDropouts = 5; $0.internetDr
 diagnosis("uplink drops out", with { $0.internetDropouts = 3 }, [(.warn, "internet dropped out for a moment 3 times")])
 diagnosis("unreported values", with { link(&$0) { $0.noise = 0; $0.txRate = 0; $0.security = .max } }, [])
 
+diagnosis("broken IPv6", with { $0.ipv6 = .broken }, [(.warn, "offers IPv6, but it doesn't work")])
+diagnosis("working IPv6", with { $0.ipv6 = .works(12) }, [])
+diagnosis("large packets vanish", with { $0.mtu = MTUInfo(interface: "en0", link: 1500, path: 1420, silent: true) }, [(.warn, "Packets over 1420 bytes vanish")])
+diagnosis("large packets vanish in the VPN", with { $0.ip!.defaultInterface = "utun4"; $0.mtu = MTUInfo(interface: "utun4", link: 1420, path: 1280, silent: true) },
+          [(.warn, "utun4"), (.warn, "MTU setting of the VPN")])
+diagnosis("smaller packets, properly reported", with { $0.mtu = MTUInfo(interface: "en0", link: 1500, path: 1492, silent: false) }, [])
+diagnosis("ISP down hides both", with { $0.internet = dead; $0.http = noWeb; $0.dns = noDNS; $0.ipv6 = .broken }, [(.bad, "problem is upstream")])
+
+// MARK: Largest packet
+
+func path(_ limit: Int, reports: Bool, hint: Bool = true) -> (Int) -> LargePing { { $0 <= limit ? .answered : (reports ? .tooBig(hint ? limit : nil) : .lost) } }
+func mtu(_ link: Int, _ send: @escaping (Int) -> LargePing) -> String { findMTU(link: link, send: send).map { "\($0.path) \($0.silent)" } ?? "none" }
+expect(mtu(1500, path(1500, reports: true)) == "1500 false", "nothing in the way")
+expect(mtu(9000, path(1500, reports: false)) == "1500 false", "jumbo frames locally don't matter on the internet")
+expect(mtu(1500, path(1492, reports: true)) == "1492 false" && mtu(1500, path(1492, reports: true, hint: false)) == "1492 false", "PPPoE, with and without the limit in the message")
+expect(mtu(1500, path(1420, reports: false)) == "1420 true" && mtu(1500, path(1415, reports: false)) == "1400 true", "vanishing packets")
+expect(mtu(1500, path(0, reports: false)) == "none", "no verdict without any reply")
+expect(parseLargePing("1480 bytes from 1.1.1.1: icmp_seq=0 ttl=57 time=9.1 ms") == .answered && parseLargePing("556 bytes from 192.0.2.1: frag needed and DF set (MTU 1492)") == .tooBig(1492)
+    && parseLargePing("ping: sendto: Message too long") == .tooBig(nil) && parseLargePing("Request timeout for icmp_seq 0") == .lost, "ping output for large packets")
+
+// MARK: IPv6 connections, against this Mac itself
+
+do {
+    let server = socket(AF_INET6, SOCK_STREAM, 0)
+    var sa = sockaddr_in6(), length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+    sa.sin6_len = UInt8(length); sa.sin6_family = sa_family_t(AF_INET6); inet_pton(AF_INET6, "::1", &sa.sin6_addr)
+    let bound = withUnsafeMutablePointer(to: &sa) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(server, $0, length) == 0 && listen(server, 1) == 0 && getsockname(server, $0, &length) == 0 } }
+    let port = UInt16(bigEndian: sa.sin6_port)
+    expect(bound && connectTime("::1", port: port, via: "lo0", timeout: 1000) != nil, "a working IPv6 connection")
+    close(server)
+    expect(connectTime("::1", port: port, via: "lo0", timeout: 1000) == nil, "a refused one")
+    expect(connectTime("::1", port: port, via: "nope0", timeout: 1000) == nil && connectTime("nonsense", port: 1, via: "lo0", timeout: 100) == nil, "bad input")
+}
+expect(interfaceInfo("lo0").mtu != nil && !interfaceInfo("lo0").publicIPv6, "interface details")
+
+// MARK: Where routers are
+
+let amsterdam = Place(city: "Amsterdam", country: "NL", lat: 52.37, lon: 4.90)
+let london = Place(city: "London", country: "GB", lat: 51.51, lon: -0.13), munich = Place(city: "Munich", country: "DE", lat: 48.14, lon: 11.58)
+for (name, city) in [("ae-7.r22.nwrknj03.us.bb.gin.ntt.net", "Newark"), ("ae-1.r26.sttlwa01.us.bb.gin.ntt.net", "Seattle"), ("ae-1.a00.saplbr02.br.bb.gin.ntt.net", "Sao Paulo"),
+                     ("lag-21-0.ear7.ams1.neo.colt.net", "Amsterdam"), ("ae1.3505.edge9.sanjose1.net.lumen.tech", "San Jose"), ("et-1-1-0-0-cpt1-ir1.net.tenet.ac.za", "Cape Town"),
+                     ("adm-bb3-link.ip.twelve99.net", "Amsterdam"), ("be2434.ccr41.par01.atlas.cogentco.com", "Paris")] {
+    expect(cityInName(name)?.city == city, "\(name) is in \(city), got \(cityInName(name)?.city ?? "nothing")")
+}
+for name in ["www.paris.com", "192-0-2-55.fixed.example.net", "ae0.core1.example.com", "localhost", "", "...", "ftp.jaist.ac.jp"] { expect(cityInName(name) == nil, "\(name) says nothing about a city") }
+expect(countryOfName("a.b.co.uk") == "GB" && countryOfName("x.registro.br") == "BR" && countryOfName("a.example.net") == nil, "country from a name")
+expect(choosePlace(name: "ae-7.r22.nwrknj03.us.bb.gin.ntt.net", ripe: (munich, 60), ms: 194, home: amsterdam)?.city == "Newark", "the name beats RIPE")
+expect(choosePlace(name: "syd1.example.net", ripe: (london, 60), ms: 12, home: amsterdam)?.city == "London", "Sydney can't answer in 12 ms")
+expect(choosePlace(name: nil, ripe: (munich, 20), ms: 200, home: amsterdam) == nil, "a weak guess is dropped")
+expect(choosePlace(name: "x.core1.registro.br", ripe: (munich, 32), ms: 203, home: amsterdam).map { $0.city == "Sao Paulo" && $0.approximate } == true, "the country decides when RIPE contradicts it")
+let london80 = Data(#"{"location":{"cityNameAscii":"London","countryCodeAlpha2":"GB","latitude":51.5,"longitude":-0.12,"score":80.5}}"#.utf8)
+expect(parseIPmap(london80)?.place.city == "London" && parseIPmap(london80)?.score == 80.5 && parseIPmap(Data("{}".utf8)) == nil && parseIPmap(Data("<html>".utf8)) == nil, "RIPE's answer")
+expect(abs(kilometres(amsterdam, london) - 358) < 5, "distance")
+expect(parseZonePosition("+5222+00454").map { abs($0.lat - 52.367) < 0.01 && abs($0.lon - 4.9) < 0.01 } == true && parseZonePosition("-3352+15113").map { $0.lat < -33.8 && $0.lon > 151 } == true
+    && parseZonePosition("+404251-0740023").map { abs($0.lon + 74.006) < 0.01 } == true && parseZonePosition("x") == nil, "time zone positions")
+expect(homePlace("Europe/Amsterdam")?.country == "NL" && homePlace("Nowhere/At_All") == nil, "home from the time zone")
+expect(["10.0.0.1", "100.64.0.1", "172.20.1.1", "192.168.1.1", "169.254.1.1", "junk"].allSatisfy(isPrivateAddress) && !["100.128.0.1", "172.32.0.1", "8.8.8.8"].contains(where: isPrivateAddress), "private addresses")
+
+// MARK: Traces
+
+expect(parseHop(" 7  198.51.100.1  81.2 ms  80.9 ms") == Hop(n: 7, address: "198.51.100.1", ms: 80.9) && parseHop(" 3  * *") == Hop(n: 3) && parseHop(" 4  * 198.51.100.2  9.5 ms")?.ms == 9.5, "traceroute lines")
+expect(parseHop("    198.51.100.9  81.2 ms") == nil && parseHop("traceroute to x (198.51.100.1), 30 hops max") == nil && parseHop("") == nil, "other lines are skipped")
+expect(validHost(" WWW.Example.com ") == "www.example.com" && ["", "-I", "a b", "x;ls", "a/b", String(repeating: "a", count: 300)].allSatisfy { validHost($0) == nil }, "host names")
+
+let tokyo = Place(city: "Tokyo", country: "JP", lat: 35.68, lon: 139.69), newark = Place(city: "Newark", country: "US", lat: 40.74, lon: -74.17), seattle = Place(city: "Seattle", country: "US", lat: 47.61, lon: -122.33)
+func route(_ hops: [(Double?, Place?)], _ status: Trace.Status = .reached) -> Trace {
+    Trace(destination: destinations[0], home: amsterdam, hops: hops.enumerated().map { Hop(n: $0.offset + 1, address: $0.element.0 == nil ? nil : "198.51.100.\($0.offset)", ms: $0.element.0, place: $0.element.1) }, status: status)
+}
+let toJapan = route([(3, nil), (10, amsterdam), (14, london), (198, newark), (151, seattle), (nil, nil), (244, tokyo), (256, tokyo)])
+expect(toJapan.floors == [3, 10, 14, 151, 151, nil, 244, 256], "a slow router doesn't count against the route: \(toJapan.floors)")
+expect(toJapan.stops.map(\.city) == ["Amsterdam", "London", "Newark", "Seattle", "Tokyo"], "stops: \(toJapan.stops.map(\.city))")
+expect(toJapan.summary.contains("+137 ms, from hop 3 to hop 5 (London to Seattle") && toJapan.summary.contains("fits the distance"), "a tunnel is judged as a whole: \(toJapan.summary)")
+expect(route([(3, nil), (12, amsterdam), (150, london), (151, london)]).summary.contains("more than the distance explains"), "a delay without distance")
+expect(!route([(3, nil), (5, amsterdam)]).summary.contains("biggest"), "a short route has no biggest step")
+expect(route([(3, nil), (12, amsterdam)], .stopped).summary.hasPrefix("Nothing answers after hop 2"), "an unfinished route")
+expect(route([(nil, nil)], .stopped).summary.hasPrefix("No router answered"), "a dead network")
+var guess = tokyo; guess.approximate = true
+expect(route([(244, tokyo), (246, guess)]).stops.count == 2 && route([(244, guess)]).stops.last?.approximate == true, "a country-only guess is used only when there is nothing better")
+expect(abs(greatCircle(seattle, tokyo).map(\.lat).max()! - 54) < 4 && greatCircle(tokyo, tokyo).count == 2, "routes curve over the globe")
+expect(destinations.allSatisfy { validHost($0.host) == $0.host && $0.place != nil }, "built-in destinations")
+
 // MARK: Statistics and parsing
 
 let mixed = PingStats([burst(0, [10, 20], sent: 4), burst(1, []), burst(2, [])])
@@ -136,7 +217,7 @@ expect(!clean("x\u{1B}]0;evil\u{07}").unicodeScalars.contains { $0.value < 0x20 
 // MARK: Keys
 
 func keys(_ s: String) -> [Key] { var b = Array(s.utf8); return parseKeys(&b) }
-expect(keys("q\t\u{3}\u{1A}") == [.char("q"), .tab, .interrupt, .suspend], "plain keys")
+expect(keys("q\t\u{3}\u{1A}\r\u{7F}") == [.char("q"), .tab, .interrupt, .suspend, .enter, .backspace], "plain keys")
 expect(keys("\u{1B}[A\u{1B}OB\u{1B}[5~\u{1B}[6~\u{1B}[Z") == [.up, .down, .pageUp, .pageDown, .backTab], "escape sequences")
 expect(keys("\u{1B}[3~é") == [], "unknown keys are ignored")
 var partial = Array("\u{1B}[".utf8)
@@ -264,7 +345,7 @@ let reconnect = play(16) { net in
     let online = { net.now < 4 || net.now > 9 }
     return Probes(link: { (4..<7).contains(net.now) ? .off("en0") : up }, ip: { _ in online() ? healthy().ip! : IPInfo() },
                   burst: { _, _ in quickBurst(online()) }, dns: { _ in if !online() { sleep(3); return noDNS }; return healthy().dns! },
-                  http: { online() ? healthy().http! : noWeb }, scan: { ScanInfo() })
+                  http: { online() ? healthy().http! : noWeb }, ipv6: { _ in .notOffered }, mtu: { _ in nil }, scan: { ScanInfo() })
 }
 expect(reconnect.last?.title == "healthy" && reconnect.allSatisfy { ["healthy", "measuring"].contains($0.title) || $0.title.hasPrefix("Wi-Fi is off") }, "a normal reconnect raises no false alarm: \(reconnect)")
 
@@ -272,14 +353,14 @@ let moved = play(16) { net in
     // At 4 s the Mac lands on another network without a visible disconnect, and that one is dead.
     let ok = { net.now < 4 }
     return Probes(link: { up }, ip: { _ in ok() ? healthy().ip! : otherIP }, burst: { _, _ in quickBurst(ok()) },
-                  dns: { _ in if !ok() { sleep(4); return noDNS }; return healthy().dns! }, http: { ok() ? healthy().http! : noWeb }, scan: { ScanInfo() })
+                  dns: { _ in if !ok() { sleep(4); return noDNS }; return healthy().dns! }, http: { ok() ? healthy().http! : noWeb }, ipv6: { _ in .notOffered }, mtu: { _ in nil }, scan: { ScanInfo() })
 }
 expect(moved.last?.title.contains("(198.51.100.1) is not answering") == true && !moved.contains { $0.at > 8 && $0.title == "healthy" }, "a dead new network is never called healthy: \(moved)")
 
 // MARK: Drawing
 
 func live(_ s: Snapshot, seconds: Int = 90) -> LiveState {
-    var l = LiveState(); l.snapshot = s
+    var l = LiveState(); l.snapshot = s; l.trace = toJapan
     for i in 0..<seconds {
         l.linkHistory.append(LinkSample(date: t0 + Double(i), link: s.link?.info.map { var x = $0; x.rssi += (i / 7) % 6; return x }))
         l.gatewayHistory.append(burst(Double(i), s.gateway?.received == 0 ? [] : [s.gateway?.avg ?? 4]))
@@ -325,6 +406,31 @@ expect(screen(live(healthy()), 80, 24).0.contains("✓ healthy"), "healthy title
 expect(screen(live(Snapshot()), 80, 24).0.contains("measuring…"), "not called healthy before it is measured")
 expect(screen(live(scenes[6].1), 80, 24).0.contains("✗ 1 problem "), "problem count")
 let small = screen(live(everythingWrong), 80, 24).0
+func mapScreen(_ t: Trace?, zoom: Bool? = nil, input: String? = nil, _ w: Int = 80, _ h: Int = 24) -> String {
+    var l = live(healthy()); l.trace = t
+    var v = ViewState(); v.tab = .map; v.zoom = zoom; v.input = input
+    let c = render(l, &v, w, h, t0 + 90)
+    return (0..<h).map { c.text($0) }.joined(separator: "\n")
+}
+expect(["London", "Seattle", "Tokyo", "world", "fits the distance"].allSatisfy { mapScreen(toJapan).contains($0) }, "the map shows the route and its conclusion")
+let nearby = route([(3, amsterdam), (12, london)])
+expect(mapScreen(nearby).contains("zoomed in") && mapScreen(nearby, zoom: false).contains("world"), "short routes are zoomed in")
+let rotterdam = Place(city: "Rotterdam", country: "NL", lat: 51.92, lon: 4.48)
+var twice = Canvas(100, 30)
+drawMap(&twice, x: 0, y: 0, w: 100, h: 30, stops: [amsterdam, rotterdam, amsterdam, newark], zoom: false, progress: 0)
+let labels = (0..<30).map { twice.text($0) }.joined(separator: "\n")
+expect(labels.components(separatedBy: "Amsterdam").count == 2 && labels.contains("Rotterdam") && labels.contains("Newark"), "a city passed twice gets one label")
+let around = route([(100, newark), (250, tokyo), (300, Place(city: "Mumbai", country: "IN", lat: 19, lon: 73))])
+expect(mapScreen(around, zoom: true).contains("world"), "a route around the globe can't be zoomed")
+expect(mapScreen(route([(3, amsterdam)])).components(separatedBy: "Amsterdam").count == 3, "one place gets one label (and one row)")
+expect(mapScreen(nil, input: "example.com").contains("Trace to: example.com") && mapScreen(nil, input: "x").contains("enter trace"), "typing a host")
+for places in [[], [amsterdam], [tokyo, newark], [Place(city: "Pole", country: "", lat: 90, lon: 180), Place(city: "Other", country: "", lat: -90, lon: -180)]] {
+    for (w, h) in [(0, 0), (5, 3), (40, 10), (300, 90)] { for zoom in [true, false] { for p in [0, 0.5, 1] {
+        var c = Canvas(Swift.max(1, w), Swift.max(1, h)); drawMap(&c, x: 0, y: 0, w: w, h: h, stops: places, zoom: zoom, progress: p); checks += 1
+    } } }
+}
+let cramped = screen(live(with { $0.ipv6 = .broken; $0.mtu = MTUInfo(interface: "en0", link: 1500, path: 1420, silent: true) }), 80, 24).0
+expect(cramped.contains("offered, but broken") && cramped.contains("1420, larger ones lost"), "problems stay visible when there is little room")
 expect(small.contains("DNS  "), "the DNS row fits at 80x24")
 expect(screen(live(with { $0.dns!.servers = [DNSServerResult(server: "2001:4860:4860:0:0:0:0:8888", ok: true, ms: 112)] }), 80, 34).0.contains("✓ 112 ms  2001:4860"), "a long DNS address doesn't hide the result")
 expect(screen(live(with { $0.gateway = stats(12, lost: 5); $0.internet = stats(12, lost: 5) }), 72, 24).0.contains("12.5% loss"), "loss is readable at the minimum width")
