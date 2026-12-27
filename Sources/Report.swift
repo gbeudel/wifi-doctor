@@ -35,6 +35,11 @@ struct Reporter {
             let signal = rssiLevel(l.rssi)
             line(.info, "Interface", l.interface)
             line(.info, "Network", l.ssid ?? names.own ?? "(name hidden by macOS location privacy)")
+            if let b = names.ownBSSID {
+                let ap = identify(b, among: readNeighbours(l.interface))
+                s.ap = ap
+                line(.info, "Access point", ap.bssid + (ap.ipText.map { ", \($0)" } ?? ", IP address unknown"))
+            }
             line(signal.level, "Signal (RSSI)", "\(l.rssi) dBm, \(signal.word)")
             line(.info, "Noise", l.noise == 0 ? "not reported" : "\(l.noise) dBm")
             if let snr = l.snr { line(snrLevel(snr), "SNR", "\(snr) dB") }
@@ -112,6 +117,9 @@ struct Reporter {
             s.scan?.link = state.info
             if let e = r.error { line(.warn, "Scan", "failed: \(e)") }
             else { line(.info, "Seen", "\(r.total) networks on \(r.channels.count) channels") }
+            for a in r.accessPoints {
+                line(.info, "  Access point", "\(a.rssi) dBm on \(a.band.name) ch \(a.channel), \(a.ap.bssid)" + (a.ap.ipText.map { ", \($0)" } ?? "") + (a.mine ? paint(" ← you", "35;1") : ""))
+            }
             for c in r.channels {
                 let mine = state.info.map { $0.band == c.band && $0.channel == c.channel } ?? false
                 line(.info, "  \(c.band.name) ch \(c.channel)", "\(c.rssis.count) networks (\(c.strong) strong, best \(c.best) dBm)" + (mine ? paint(" ← you", "35;1") : ""))
@@ -143,6 +151,7 @@ struct Reporter {
                          "band": l.band.name, "width": l.width, "phy": phyName(l.phy), "security": securityName(l.security)]
         }
         if let i = s.ip { o["ip"] = ["ipv4": i.ipv4, "gateway": i.router ?? "", "default_interface": i.defaultInterface ?? "", "dns": i.dnsServers] }
+        if let a = s.ap { o["access_point"] = ["bssid": a.bssid, "ip": a.ip as Any? ?? NSNull(), "ip_exact": a.exact] }
         for (key, p) in [("gateway_ping", s.gateway), ("internet_ping", s.internet)] {
             if let p = p { o[key] = ["avg_ms": p.avg, "median_ms": p.median, "max_ms": p.max, "jitter_ms": p.jitter, "loss_pct": p.loss] }
         }

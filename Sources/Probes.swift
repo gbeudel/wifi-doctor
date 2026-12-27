@@ -47,8 +47,13 @@ func byChannel(_ networks: [Heard]) -> [ChannelUse] {
 }
 
 func scanChannels(withNames: Bool) -> ScanInfo {
-    guard CWWiFiClient.shared().interface() != nil else { return ScanInfo(error: "no Wi-Fi interface") }
-    if withNames, let networks = askHelper(.scan).networks, !networks.isEmpty { return ScanInfo(channels: byChannel(networks)) }
+    guard let i = CWWiFiClient.shared().interface() else { return ScanInfo(error: "no Wi-Fi interface") }
+    if withNames {
+        let names = askHelper(.scan)
+        if let networks = names.networks, !networks.isEmpty {
+            return ScanInfo(channels: byChannel(networks), accessPoints: accessPoints(names, readNeighbours(i.interfaceName ?? "en0")))
+        }
+    }
     do { return ScanInfo(channels: byChannel(try hearNetworks())) } catch {
         let e = error as NSError      // code first: it is the useful part when the line gets cut off
         return ScanInfo(error: clean("\(e.domain) \(e.code): \(e.localizedDescription)".replacingOccurrences(of: "\u{2019}", with: "'")))

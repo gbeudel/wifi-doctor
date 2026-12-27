@@ -133,6 +133,7 @@ extension ChannelUse {
 struct ScanInfo {
     var date = Date()
     var channels: [ChannelUse] = []
+    var accessPoints: [HeardAP] = []     // of our own network
     var error: String?
     var link: LinkInfo?           // our own connection at the time of the scan
     var total: Int { channels.reduce(0) { $0 + $1.rssis.count } }
@@ -154,6 +155,7 @@ struct Snapshot {
     var http: HTTPInfo?
     var ipv6: IPv6State?
     var mtu: MTUInfo?
+    var ap: AccessPoint?
     var scan: ScanInfo?
     var steady: Steady?           // nil: judge the link by its latest values
     var awaitingAddress = false   // just connected; DHCP gets a moment before we call it broken
@@ -261,6 +263,14 @@ func diagnose(_ s: Snapshot) -> [Finding] {
        let mine = s.scan?.channels.first(where: { $0.band == link.band && $0.channel == link.channel }) {
         let rivals = mine.rivals(ownRSSI: own.rssi)
         if rivals >= 3 { add(.warn, "\(rivals) other strong networks share your channel (\(link.channel)), so congestion is likely. A quieter channel may help.") }
+    }
+
+    // The scan is about where the Mac was then, so it says nothing once it has switched.
+    if let (mine, nearer) = s.scan.flatMap({ nearerAP($0.accessPoints) }), s.ap == nil || s.ap?.bssid == mine.ap.bssid {
+        let place = nearer.ap.ipText ?? nearer.ap.bssid
+        add(.warn, "Your Mac holds on to a distant access point (\(mine.rssi) dBm), while \(place) of the same network is much stronger (\(nearer.rssi) dBm, channel \(nearer.channel)). Turn Wi-Fi off and on to switch. If it keeps happening, lower the transmit power of the access points or turn on roaming assistance (802.11k/v).")
+    } else if s.ap != nil && s.scan == nil && signal.level != .ok {
+        add(.info, "If this network has more access points, a channel scan shows whether a nearer one is available.")
     }
 
     // 2. IP
